@@ -28,6 +28,9 @@
 **Bookmarks**
 - Per-document bookmarks, persisted between sessions
 
+**Export**
+- Export the current page as PNG or JPEG using the application menu and native Save As dialog. Exports use a bounded render at approximately 144 DPI in original page orientation, independent of view zoom.
+
 **Print**
 - LitheXPDF page selector (current page, all pages, or a custom range), then the native Windows printer dialog
 

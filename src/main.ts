@@ -16,6 +16,9 @@ const reader = new PdfReaderUi(document, {
   isDesktop: isTauri(),
   pickPdf: () => open({ multiple: true, directory: false, filters: [{ name: "PDF documents", extensions: ["pdf"] }] }),
   invoke: (command, args) => invoke(command, args),
+  savePageImage: isTauri() ? (format, pageNumber, data) => invoke<boolean>("save_page_image", data, {
+    headers: { "x-image-format": format, "x-page-number": String(pageNumber) },
+  }) : undefined,
 });
 if (isTauri()) {
   void invoke<string | null>("take_startup_pdf_path")

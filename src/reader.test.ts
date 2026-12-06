@@ -66,7 +66,7 @@ describe("reader image lifecycle", () => {
       <form id="search-form"><input id="search-input"/><button id="search-button"></button></form>
       <input id="search-match-case" type="checkbox"/><input id="search-whole-word" type="checkbox"/>
       <aside id="search-panel" hidden><button id="search-panel-close"></button><p id="search-summary"></p><ol id="search-results"></ol></aside>
-      <button id="theme-toggle"></button>
+      <button id="theme-toggle"></button><button id="menu-export-png"></button><button id="menu-export-jpg"></button>
       <dialog id="print-dialog">
         <p id="print-document-summary"></p><p id="print-current-summary"></p>
         <p id="print-all-summary"></p><p id="print-range-summary"></p>
@@ -75,6 +75,33 @@ describe("reader image lifecycle", () => {
         <p id="print-error" hidden></p><button id="print-confirm" type="button"></button>
       </dialog>
       <section id="viewer"><div id="loading-state" class="loading-state" hidden></div><div id="page-stack" class="page-stack" hidden><img id="page-image" hidden></div><div id="empty-state" class="empty-state"></div><div id="error-state" class="error-state" hidden></div></section></main>`;
+  });
+
+  it("exports the current page as a bounded PNG through the native save bridge", async () => {
+    const savePageImage = vi.fn(async () => true);
+    const bridge: ReaderBridge = {
+      pickPdf: async () => null,
+      invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+        if (command === "open_pdf") return { document_id: id, generation: 7, page_count: 2, page_width_points: 612, page_height_points: 792 } as never;
+        if (command === "render_page") return pageFrame(Number(args?.pageIndex ?? 0)) as never;
+        return undefined as never;
+      }),
+      savePageImage,
+      createObjectURL: () => "blob:export-test",
+      revokeObjectURL: () => undefined,
+    };
+    const ui = new PdfReaderUi(document, bridge);
+    const button = document.querySelector<HTMLButtonElement>("#menu-export-png")!;
+    expect(button.disabled).toBe(true);
+    await ui.open("C:\\Documents\\sample.pdf");
+    expect(button.disabled).toBe(false);
+    button.click();
+    await vi.waitFor(() => expect(savePageImage).toHaveBeenCalledWith("png", 1, expect.any(ArrayBuffer)));
+    expect(bridge.invoke).toHaveBeenCalledWith("render_page", expect.objectContaining({
+      pageIndex: 0, width: 1224, height: 1584, zoom: 1,
+    }));
+    await vi.waitFor(() => expect(button.disabled).toBe(false));
+    await ui.close();
   });
 
   it("starts with the loading indicator and page image hidden", () => {

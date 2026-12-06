@@ -100,6 +100,13 @@ Open each of the following PDF types and verify rendering is correct:
 
 ---
 
+## Page image export
+
+- [ ] Export the current page as PNG and JPEG; verify both files open and show the selected page.
+- [ ] Cancel the Save As dialog; verify no file is created.
+- [ ] Change view zoom or rotation; export still uses the original page orientation.
+- [ ] Verify export is disabled without a document and does not alter the source PDF.
+
 ## Known issues
 
 | Issue | Status |

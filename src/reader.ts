@@ -34,6 +34,7 @@ const MAX_TEXT_LAYER_BYTES = 60 * 1024;
 
 type RenderMode = "current" | "nearby" | "balanced" | "maximum";
 type PageRotation = 0 | 90 | 180 | 270;
+export type PageImageFormat = "png" | "jpg";
 type PrintScope = "currentPage" | "allPages" | "range";
 
 interface ReaderTab {
@@ -126,6 +127,7 @@ export interface ReaderBridge {
   createObjectURL?(blob: Blob): string;
   revokeObjectURL?(url: string): void;
   bookmarks?: BookmarkStore;
+  savePageImage?(format: PageImageFormat, pageNumber: number, data: ArrayBuffer): Promise<boolean>;
 }
 
 export class PdfReaderUi {
@@ -174,6 +176,7 @@ export class PdfReaderUi {
   private readonly rotateLeftButton: HTMLButtonElement | null;
   private readonly rotateRightButton: HTMLButtonElement | null;
   private readonly zoomLevel: HTMLElement | null;
+  private exportingPage = false;
   private readonly printButton: HTMLButtonElement | null;
   private readonly printDialog: HTMLDialogElement;
   private readonly printDocumentSummary: HTMLElement;
@@ -315,6 +318,12 @@ export class PdfReaderUi {
     this.optional<HTMLButtonElement>("#menu-zoom-out")?.addEventListener("click", () => { this.setMenuOpen(false); this.changeZoom(-0.1); });
     this.optional<HTMLButtonElement>("#menu-rotate-left")?.addEventListener("click", () => { this.setMenuOpen(false); this.rotateCurrentView(-90); });
     this.optional<HTMLButtonElement>("#menu-rotate-right")?.addEventListener("click", () => { this.setMenuOpen(false); this.rotateCurrentView(90); });
+    for (const format of ["png", "jpg"] as const) {
+      this.optional<HTMLButtonElement>(`#menu-export-${format}`)?.addEventListener("click", () => {
+        this.setMenuOpen(false);
+        void this.exportCurrentPage(format);
+      });
+    }
     this.optional<HTMLButtonElement>("#menu-print")?.addEventListener("click", () => { this.setMenuOpen(false); this.openPrintDialog(); });
     this.optional<HTMLButtonElement>("#menu-settings")?.addEventListener("click", () => { this.setMenuOpen(false); this.showDialog("#settings-dialog"); });
     this.optional<HTMLButtonElement>("#menu-about")?.addEventListener("click", () => { this.setMenuOpen(false); this.showDialog("#about-dialog"); });
@@ -910,6 +919,46 @@ export class PdfReaderUi {
       return;
     }
     this.printRangeSummary.textContent = `Pages ${start.toLocaleString()}–${end.toLocaleString()} of ${pageCount.toLocaleString()} · ${end - start + 1} ${(end - start + 1) === 1 ? "page" : "pages"}`;
+  }
+
+  private async exportCurrentPage(format: PageImageFormat): Promise<void> {
+    const doc = this.current;
+    const save = this.bridge.savePageImage;
+    if (!doc || !save || this.exportingPage) return;
+    const index = this.pageIndex;
+    const generationToken = this.generationToken;
+    const isCurrent = () => generationToken === this.generationToken
+      && this.current?.document_id === doc.document_id && this.current.generation === doc.generation;
+    this.exportingPage = true;
+    this.updateControls();
+    this.clearError();
+    this.status.textContent = "Exporting page…";
+    try {
+      // Re-render independently of viewport zoom, within the worker's bitmap limits.
+      const [width, height] = targetDimensions(doc.page_width_points * 2, doc.page_width_points, doc.page_height_points);
+      const buffer = await this.bridge.invoke<ArrayBuffer>("render_page", {
+        requestToken: crypto.randomUUID(), documentId: doc.document_id, generation: doc.generation,
+        pageIndex: index, width, height, zoom: 1,
+      });
+      if (!isCurrent()) return;
+      const parsed = parseRenderResponse(buffer, {
+        documentId: doc.document_id, generation: doc.generation, pageIndex: index,
+        tabId: uuidBytes(doc.document_id),
+      });
+      let data = parsed.png.slice().buffer as ArrayBuffer;
+      if (format === "jpg") data = await encodePageJpeg(data, this.appDocument());
+      if (!isCurrent()) return;
+      const saved = await save(format, index + 1, data);
+      if (isCurrent()) this.status.textContent = saved ? `Page ${index + 1} exported` : "Ready";
+    } catch (error) {
+      if (isCurrent()) {
+        this.showError(error);
+        this.status.textContent = "Unable to export page";
+      }
+    } finally {
+      this.exportingPage = false;
+      this.updateControls();
+    }
   }
 
   private async submitPrintDocument(): Promise<void> {
@@ -1809,6 +1858,10 @@ export class PdfReaderUi {
     if (menuRotateLeft) menuRotateLeft.disabled = !doc;
     if (menuRotateRight) menuRotateRight.disabled = !doc;
     if (this.printButton) this.printButton.disabled = !doc;
+    for (const format of ["png", "jpg"] as const) {
+      const button = this.optional<HTMLButtonElement>(`#menu-export-${format}`);
+      if (button) button.disabled = !doc || !this.bridge.savePageImage || this.exportingPage;
+    }
     this.previousButton.disabled = !doc || this.pageIndex <= 0;
     this.nextButton.disabled = !doc || this.pageIndex >= doc.page_count - 1;
     this.pageNumber.disabled = !doc;
@@ -2197,4 +2250,29 @@ function targetDimensions(cssWidth: number, pageWidth: number, pageHeight: numbe
   const ratio = pageHeight / pageWidth;
   const scale = Math.min(1, 8192 / width, 8192 / (width * ratio), Math.sqrt(8_388_608 / (width * width * ratio)));
   return [Math.max(1, Math.floor(width * scale)), Math.max(1, Math.floor(width * ratio * scale))];
+}
+
+async function encodePageJpeg(png: ArrayBuffer, document: Document): Promise<ArrayBuffer> {
+  const bitmap = await createImageBitmap(new Blob([png], { type: "image/png" }));
+  const canvas = document.createElement("canvas");
+  try {
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("JPEG encoding is unavailable.");
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(bitmap, 0, 0);
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((result) => {
+        if (!result || result.type !== "image/jpeg") reject(new Error("JPEG encoding failed."));
+        else resolve(result);
+      }, "image/jpeg", 0.92);
+    });
+    return await blob.arrayBuffer();
+  } finally {
+    bitmap.close();
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
