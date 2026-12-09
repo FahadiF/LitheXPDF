@@ -29,7 +29,7 @@ const DEFAULT_PDF_STARTUP_PROMPT_KEY = "lithexpdf.defaultPdfStartupPrompt.v1";
 const DEFAULT_PDF_FIRST_RUN_SEEN_KEY = "lithexpdf.defaultPdfFirstRunSeen.v1";
 const SESSION_RESTORE_KEY = "lithexpdf.sessionRestore.v1";
 const SESSION_TABS_KEY = "lithexpdf.sessionTabs.v1";
-const APP_VERSION = "0.2.0";
+const APP_VERSION = "0.2.1";
 const MAX_TEXT_LAYER_BYTES = 60 * 1024;
 
 type RenderMode = "current" | "nearby" | "balanced" | "maximum";
@@ -127,7 +127,7 @@ export interface ReaderBridge {
   createObjectURL?(blob: Blob): string;
   revokeObjectURL?(url: string): void;
   bookmarks?: BookmarkStore;
-  savePageImage?(format: PageImageFormat, pageNumber: number, data: ArrayBuffer): Promise<boolean>;
+  savePageImage?(format: PageImageFormat, pageNumber: number, data: ArrayBuffer, documentName?: string): Promise<boolean>;
 }
 
 export class PdfReaderUi {
@@ -219,7 +219,7 @@ export class PdfReaderUi {
   private searchRunning = false;
   private queuedSearch?: { sequence: number; documentId: string; generation: number; query: string; matchCase: boolean; wholeWord: boolean };
   private readonly textLayerCache = new Map<number, TextSpan[]>();
-  private readonly textLayerPending = new Set<number>();
+  private readonly textLayerPending = new Set<string>();
   private selectionOverlayRafId: number | null = null;
 
   constructor(private readonly root: ParentNode, private readonly bridge: ReaderBridge) {
@@ -407,7 +407,11 @@ export class PdfReaderUi {
     });
     this.appDocument().addEventListener("pointerup", () => this.updateSelectionOverlay());
     this.viewer.addEventListener("scroll", () => this.scheduleSelectionOverlayUpdate(), { passive: true });
-    this.appDocument().defaultView?.addEventListener("resize", () => this.scheduleSelectionOverlayUpdate());
+    this.appDocument().defaultView?.addEventListener("resize", () => {
+      this.syncTextLayerScales();
+      this.scheduleSelectionOverlayUpdate();
+    });
+    this.updateControls();
   }
 
   private optional<T extends HTMLElement = HTMLElement>(selector: string): T | null {
@@ -795,6 +799,7 @@ export class PdfReaderUi {
     this.pageStack.style.maxWidth = Math.round(1200 * this.zoom) + "px";
     this.pageStack.dataset.zoom = String(this.zoom);
     if (this.zoomLevel) this.zoomLevel.textContent = Math.round(this.zoom * 100) + "%";
+    this.syncTextLayerScales();
   }
 
   private changeZoom(delta: number): void {
@@ -803,6 +808,7 @@ export class PdfReaderUi {
     if (next === this.zoom) return;
     this.zoom = next;
     this.saveActiveTabState();
+    this.clearRenderedTextLayers();
     this.applyZoom();
     this.clearPrefetchCache();
     this.prefetchCapacityBlocked = false;
@@ -826,7 +832,9 @@ export class PdfReaderUi {
       : 0;
     this.rotation = normalizeRotation(this.rotation + delta);
     this.saveActiveTabState();
+    this.clearRenderedTextLayers();
     this.applyRotationToSlots();
+    if (this.current) void this.fetchAndRenderTextLayer(this.pageIndex, this.current);
     this.appDocument().defaultView?.requestAnimationFrame(() => {
       if (slot && this.pageSlots[this.pageIndex] === slot) {
         const top = slot.getBoundingClientRect().top - this.viewer.getBoundingClientRect().top + this.viewer.scrollTop;
@@ -948,7 +956,9 @@ export class PdfReaderUi {
       let data = parsed.png.slice().buffer as ArrayBuffer;
       if (format === "jpg") data = await encodePageJpeg(data, this.appDocument());
       if (!isCurrent()) return;
-      const saved = await save(format, index + 1, data);
+      const activeTab = this.tabs.find((tab) => tab.id === this.activeTabId);
+      const documentName = activeTab?.name ?? this.currentPath?.split(/[\\/]/).at(-1);
+      const saved = await save(format, index + 1, data, documentName);
       if (isCurrent()) this.status.textContent = saved ? `Page ${index + 1} exported` : "Ready";
     } catch (error) {
       if (isCurrent()) {
@@ -1125,6 +1135,7 @@ export class PdfReaderUi {
     this.cancelCurrentRender();
     this.clearPrefetchState();
     this.clearImage();
+    this.clearTextLayerState();
     this.clearSelectionOverlay();
     this.current = undefined;
     this.currentPath = undefined;
@@ -1779,6 +1790,7 @@ export class PdfReaderUi {
     ++this.renderToken;
     this.cancelCurrentRender();
     this.clearPrefetchState();
+    this.clearTextLayerState();
     this.clearSelectionOverlay();
     this.current = undefined;
     this.currentPath = undefined;
@@ -1857,6 +1869,8 @@ export class PdfReaderUi {
     const menuRotateRight = this.optional<HTMLButtonElement>("#menu-rotate-right");
     if (menuRotateLeft) menuRotateLeft.disabled = !doc;
     if (menuRotateRight) menuRotateRight.disabled = !doc;
+    const menuPrint = this.optional<HTMLButtonElement>("#menu-print");
+    if (menuPrint) menuPrint.disabled = !doc;
     if (this.printButton) this.printButton.disabled = !doc;
     for (const format of ["png", "jpg"] as const) {
       const button = this.optional<HTMLButtonElement>(`#menu-export-${format}`);
@@ -1881,9 +1895,67 @@ export class PdfReaderUi {
     this.openButton.disabled = false;
   }
 
+  private clearTextLayerState(): void {
+    this.textLayerCache.clear();
+    this.textLayerPending.clear();
+  }
+
+  private clearRenderedTextLayers(): void {
+    this.viewer.querySelectorAll(".text-layer").forEach((el) => el.remove());
+    this.clearSelectionOverlay();
+  }
+
+  private applyTextLayerLayout(layer: HTMLElement, slot: HTMLElement, pageW: number, pageH: number): void {
+    const pageHRotated = this.rotation % 180 === 0 ? pageH : pageW;
+    const slotH = slot.clientHeight;
+    const scaleY = slotH > 0 && pageHRotated > 0 ? slotH / pageHRotated : 1;
+    layer.style.fontSize = `${(100 * scaleY).toFixed(2)}px`;
+    if (this.rotation === 0) {
+      layer.style.position = "";
+      layer.style.inset = "";
+      layer.style.left = "";
+      layer.style.top = "";
+      layer.style.width = "";
+      layer.style.height = "";
+      layer.style.transform = "";
+      return;
+    }
+    if (this.rotation === 180) {
+      layer.style.position = "absolute";
+      layer.style.inset = "0";
+      layer.style.left = "";
+      layer.style.top = "";
+      layer.style.width = "";
+      layer.style.height = "";
+      layer.style.transform = "rotate(180deg)";
+      return;
+    }
+    layer.style.position = "absolute";
+    layer.style.inset = "auto";
+    layer.style.left = "50%";
+    layer.style.top = "50%";
+    layer.style.width = `${((100 * pageW) / pageH).toFixed(4)}%`;
+    layer.style.height = `${((100 * pageH) / pageW).toFixed(4)}%`;
+    layer.style.transform = `translate(-50%, -50%) rotate(${this.rotation}deg)`;
+  }
+
+  private syncTextLayerScales(): void {
+    const doc = this.current;
+    if (!doc) return;
+    this.viewer.querySelectorAll<HTMLElement>(".text-layer").forEach((layer) => {
+      const slot = layer.parentElement;
+      if (!slot) return;
+      const pageW = Number(layer.dataset.pageWidth) || doc.page_width_points;
+      const pageH = Number(layer.dataset.pageHeight) || doc.page_height_points;
+      if (pageW > 0 && pageH > 0) this.applyTextLayerLayout(layer, slot, pageW, pageH);
+    });
+  }
+
   private async fetchAndRenderTextLayer(pageIndex: number, doc: OpenPdfResult): Promise<void> {
-    if (this.textLayerPending.has(pageIndex)) return;
-    this.textLayerPending.add(pageIndex);
+    if (this.current?.document_id !== doc.document_id || this.current.generation !== doc.generation) return;
+    const pendingKey = `${doc.document_id}:${doc.generation}:${pageIndex}`;
+    if (this.textLayerPending.has(pendingKey)) return;
+    this.textLayerPending.add(pendingKey);
     try {
       let spans = this.textLayerCache.get(pageIndex);
       if (!spans) {
@@ -1905,35 +1977,36 @@ export class PdfReaderUi {
       if (this.current?.document_id !== doc.document_id || this.current.generation !== doc.generation) return;
       const slot = this.pageSlots[pageIndex];
       if (!slot) return;
-      const slotW = slot.clientWidth;
-      const slotH = slot.clientHeight;
-      if (slotW <= 0 || slotH <= 0) return;
-      const scaleX = slotW / doc.page_width_points;
-      const scaleY = slotH / doc.page_height_points;
+      const pageW = doc.page_width_points;
+      const pageH = doc.page_height_points;
+      if (pageW <= 0 || pageH <= 0) return;
       slot.querySelectorAll(".text-layer").forEach((el) => el.remove());
-      const layer = document.createElement("div");
+      const layer = this.appDocument().createElement("div");
       layer.className = "text-layer";
       layer.setAttribute("aria-hidden", "true");
+      layer.dataset.pageWidth = String(pageW);
+      layer.dataset.pageHeight = String(pageH);
+      this.applyTextLayerLayout(layer, slot, pageW, pageH);
       for (const span of spans) {
-        const el = document.createElement("span");
+        const el = this.appDocument().createElement("span");
         el.textContent = span.t;
-        el.style.left = (span.x * scaleX).toFixed(2) + "px";
-        el.style.top = (span.y * scaleY).toFixed(2) + "px";
-        el.style.width = (span.w * scaleX).toFixed(2) + "px";
-        el.style.height = (span.h * scaleY).toFixed(2) + "px";
-        el.style.fontSize = (span.h * scaleY).toFixed(2) + "px";
+        el.style.left = ((span.x / pageW) * 100).toFixed(4) + "%";
+        el.style.top = ((span.y / pageH) * 100).toFixed(4) + "%";
+        el.style.width = ((span.w / pageW) * 100).toFixed(4) + "%";
+        el.style.height = ((span.h / pageH) * 100).toFixed(4) + "%";
+        el.style.fontSize = (span.h / 100).toFixed(4) + "em";
         layer.appendChild(el);
       }
       slot.appendChild(layer);
 
       if (!slot.querySelector(".selection-layer")) {
-        const selLayer = document.createElement("div");
+        const selLayer = this.appDocument().createElement("div");
         selLayer.className = "selection-layer";
         selLayer.setAttribute("aria-hidden", "true");
         slot.appendChild(selLayer);
       }
     } finally {
-      this.textLayerPending.delete(pageIndex);
+      this.textLayerPending.delete(pendingKey);
     }
   }
 

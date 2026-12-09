@@ -116,6 +116,63 @@ fn image_extension(format: &str, bytes: &[u8]) -> Result<&'static str, String> {
     }
 }
 
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((high << 4) | low) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn export_file_name(document_name: Option<&str>, page: u32, extension: &str) -> String {
+    let raw = document_name.map(percent_decode_lossy).unwrap_or_default();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    let without_ext = if base
+        .as_bytes()
+        .get(base.len().saturating_sub(4)..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(b".pdf"))
+    {
+        &base[..base.len() - 4]
+    } else {
+        base
+    };
+    let sanitized: String = without_ext
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '-'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches(|ch: char| ch.is_whitespace() || ch == '.' || ch == '-');
+    let mut stem = String::new();
+    for ch in trimmed.chars().take(80) {
+        stem.push(ch);
+    }
+    let stem = stem.trim_end_matches(|ch: char| ch.is_whitespace() || ch == '.' || ch == '-');
+    if stem.is_empty() {
+        format!("page-{page}.{extension}")
+    } else {
+        format!("{stem}-page-{page}.{extension}")
+    }
+}
+
 #[tauri::command]
 async fn save_page_image(
     app: tauri::AppHandle,
@@ -137,6 +194,11 @@ async fn save_page_image(
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|number| *number > 0)
         .ok_or_else(|| "Invalid page number".to_string())?;
+    let document_name = request
+        .headers()
+        .get("x-document-name")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let data = bytes.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let label = if extension == "png" {
@@ -144,11 +206,12 @@ async fn save_page_image(
         } else {
             "JPEG image"
         };
+        let suggested_name = export_file_name(document_name.as_deref(), page, extension);
         let Some(path) = app
             .dialog()
             .file()
             .add_filter(label, &[extension])
-            .set_file_name(format!("page-{page}.{extension}"))
+            .set_file_name(suggested_name)
             .blocking_save_file()
         else {
             return Ok(false);
@@ -338,7 +401,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::image_extension;
+    use super::{export_file_name, image_extension};
 
     const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
     const JPEG_MAGIC: &[u8] = &[0xff, 0xd8, 0xff];
@@ -378,5 +441,27 @@ mod tests {
             image_extension("png", &bytes).unwrap_err(),
             "Export image exceeds the size limit"
         );
+    }
+
+    #[test]
+    fn builds_sanitized_export_file_names() {
+        assert_eq!(
+            export_file_name(Some("sample.pdf"), 1, "png"),
+            "sample-page-1.png"
+        );
+        assert_eq!(
+            export_file_name(Some("C:\\Docs\\Report.PDF"), 3, "jpg"),
+            "Report-page-3.jpg"
+        );
+        assert_eq!(
+            export_file_name(Some("M%C3%A4%C3%A4r%C3%A4ys.pdf"), 2, "png"),
+            "Määräys-page-2.png"
+        );
+        assert_eq!(
+            export_file_name(Some("..:bad*name?.pdf"), 4, "png"),
+            "bad-name-page-4.png"
+        );
+        assert_eq!(export_file_name(Some(".pdf"), 1, "png"), "page-1.png");
+        assert_eq!(export_file_name(None, 5, "jpg"), "page-5.jpg");
     }
 }

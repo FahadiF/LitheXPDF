@@ -96,12 +96,63 @@ describe("reader image lifecycle", () => {
     await ui.open("C:\\Documents\\sample.pdf");
     expect(button.disabled).toBe(false);
     button.click();
-    await vi.waitFor(() => expect(savePageImage).toHaveBeenCalledWith("png", 1, expect.any(ArrayBuffer)));
+    await vi.waitFor(() => expect(savePageImage).toHaveBeenCalledWith("png", 1, expect.any(ArrayBuffer), "sample.pdf"));
     expect(bridge.invoke).toHaveBeenCalledWith("render_page", expect.objectContaining({
       pageIndex: 0, width: 1224, height: 1584, zoom: 1,
     }));
     await vi.waitFor(() => expect(button.disabled).toBe(false));
     await ui.close();
+  });
+
+  it("exports the current page as a mocked JPEG with document name and clean failure recovery", async () => {
+    const savePageImage = vi.fn(async () => true);
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0]);
+    const originalCreateImageBitmap = (globalThis as { createImageBitmap?: unknown }).createImageBitmap;
+    const closeBitmap = vi.fn();
+    (globalThis as { createImageBitmap?: unknown }).createImageBitmap = vi.fn(async () => ({
+      width: 612, height: 792, close: closeBitmap,
+    }));
+    const fillRect = vi.fn();
+    const drawImage = vi.fn();
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    const origToBlob = HTMLCanvasElement.prototype.toBlob;
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+      fillStyle: "",
+      fillRect,
+      drawImage,
+    })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.toBlob = function (callback: BlobCallback, type?: string) {
+      callback(new Blob([jpegBytes], { type: type ?? "image/jpeg" }));
+    };
+
+    try {
+      const bridge: ReaderBridge = {
+        pickPdf: async () => null,
+        invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+          if (command === "open_pdf") return { document_id: id, generation: 7, page_count: 2, page_width_points: 612, page_height_points: 792 } as never;
+          if (command === "render_page") return pageFrame(Number(args?.pageIndex ?? 0)) as never;
+          return undefined as never;
+        }),
+        savePageImage,
+        createObjectURL: () => "blob:export-jpg-test",
+        revokeObjectURL: () => undefined,
+      };
+      const ui = new PdfReaderUi(document, bridge);
+      const jpgButton = document.querySelector<HTMLButtonElement>("#menu-export-jpg")!;
+      expect(jpgButton.disabled).toBe(true);
+      await ui.open("C:\\Documents\\sample.pdf");
+      expect(jpgButton.disabled).toBe(false);
+      jpgButton.click();
+      await vi.waitFor(() => expect(savePageImage).toHaveBeenCalledWith("jpg", 1, expect.any(ArrayBuffer), "sample.pdf"));
+      const [, , payload] = savePageImage.mock.calls[0] as unknown as [string, number, ArrayBuffer, string];
+      expect([...new Uint8Array(payload)]).toEqual([...jpegBytes]);
+      expect(closeBitmap).toHaveBeenCalledTimes(1);
+      await ui.close();
+    } finally {
+      (globalThis as { createImageBitmap?: unknown }).createImageBitmap = originalCreateImageBitmap;
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+      HTMLCanvasElement.prototype.toBlob = origToBlob;
+    }
   });
 
   it("starts with the loading indicator and page image hidden", () => {
@@ -645,6 +696,70 @@ describe("reader image lifecycle", () => {
     resolveSearch({ matches: [{ page_index: 1, text: "old result" }], truncated: false });
     await Promise.resolve(); await Promise.resolve();
     expect(document.querySelector("#search-results")?.textContent).not.toContain("old result");
+    await ui.close();
+  });
+
+  it("uses percentage positioning and isolates textLayerCache across documents", async () => {
+    function encodeTextLayer(text: string): ArrayBuffer {
+      const encoded = new TextEncoder().encode(text);
+      const buf = new ArrayBuffer(4 + 18 + encoded.byteLength);
+      const view = new DataView(buf);
+      view.setUint32(0, 1, false);
+      view.setFloat32(4, 100, false);
+      view.setFloat32(8, 200, false);
+      view.setFloat32(12, 50, false);
+      view.setFloat32(16, 12, false);
+      view.setUint16(20, encoded.byteLength, false);
+      new Uint8Array(buf, 22).set(encoded);
+      return buf;
+    }
+
+    let currentDoc = "docA";
+    let generation = 0;
+    const bridge: ReaderBridge = {
+      pickPdf: async () => null,
+      invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+        if (command === "open_pdf") {
+          currentDoc = String(args?.path).includes("docB") ? "docB" : "docA";
+          generation++;
+          return {
+            document_id: String(args?.documentId ?? id),
+            generation,
+            page_count: 1,
+            page_width_points: 500,
+            page_height_points: 1000,
+          } as never;
+        }
+        if (command === "render_page") {
+          const gen = Number(args?.generation ?? generation);
+          const docId = String(args?.documentId ?? id);
+          return pageFrame(0, gen, [0x89, 0x50, 0x4e, 0x47], docId) as never;
+        }
+        if (command === "get_text_layer") {
+          return encodeTextLayer(currentDoc === "docA" ? "Alpha" : "Beta") as never;
+        }
+        return undefined as never;
+      }),
+      createObjectURL: () => "blob:text-layer-test",
+      revokeObjectURL: () => undefined,
+    };
+
+    const ui = new PdfReaderUi(document, bridge);
+    await ui.open("C:\\Docs\\docA.pdf");
+    await vi.waitFor(() => {
+      const span = document.querySelector<HTMLElement>(".text-layer span");
+      expect(span?.textContent).toBe("Alpha");
+      expect(span?.style.left).toBe("20.0000%");
+      expect(span?.style.top).toBe("20.0000%");
+      expect(span?.style.width).toBe("10.0000%");
+      expect(span?.style.height).toBe("1.2000%");
+    });
+
+    await ui.open("C:\\Docs\\docB.pdf");
+    await vi.waitFor(() => {
+      const span = document.querySelector<HTMLElement>(".text-layer span");
+      expect(span?.textContent).toBe("Beta");
+    });
     await ui.close();
   });
 });

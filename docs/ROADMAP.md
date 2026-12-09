@@ -1,7 +1,7 @@
 # LitheXPDF Roadmap
 
 This document tracks feature milestones, planned work, and long-term goals.
-Current stable release: **v0.2.0**
+Current stable release: **v0.2.1**
 
 ---
 
@@ -33,6 +33,11 @@ Current stable release: **v0.2.0**
 - **Show in Explorer** — highlights the selected PDF file in Windows Explorer
 - **Official 32-bit (x86) and 64-bit (x64) installers** — fully separated architecture pipelines, per-arch PDFium DLL packaging, and WiX component architecture alignment
 
+### v0.2.1 — Page export, selection & UI polish (Windows x64 + x86)
+- **Export current page as PNG or JPEG** — saves the active page in original orientation via native Windows Save As dialog with `{document}-page-{page}.{ext}` naming
+- **Smooth bordered text selection** — continuous per-line light-blue overlay with 1px outline, word-level span coalescing (double-click word selection), percentage positioning across resize/zoom/rotation, and strict cross-tab cache isolation
+- **UI & licensing polish** — GNU GPLv3 license migration, redesigned About and Options dialogs, and dynamic Cargo version synchronization
+
 ---
 
 ## Upcoming
@@ -54,7 +59,6 @@ Core annotation support saved as a copy of the original document:
 
 ### v0.4.0 — Export and extraction
 - Copy selected text as formatted Markdown
-- Export the current page as PNG or JPEG image
 - Table detection and CSV export for selected table regions
 
 ### v0.5.0 — Reading experience & navigation
