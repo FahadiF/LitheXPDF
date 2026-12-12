@@ -58,6 +58,7 @@ function installWindowChrome(): void {
   const syncMaximizeState = async (): Promise<void> => {
     try {
       const maximized = await appWindow.isMaximized();
+      document.documentElement.dataset.windowMaximized = String(maximized);
       maximizeButton.setAttribute("aria-label", maximized ? "Restore window" : "Maximize window");
       maximizeButton.title = maximized ? "Restore" : "Maximize";
       maximizeButton.closest<HTMLElement>(".window-controls")?.setAttribute("data-maximized", String(maximized));

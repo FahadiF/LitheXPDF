@@ -20,7 +20,6 @@ import {
   normalizeRotation,
   readAutoUpdateEnabled,
   readHighQualityRendering,
-  readReadingFilter,
   readRecentPaths,
   readRenderMode,
   readSavedSession,
@@ -84,14 +83,17 @@ export type {
   UpdateCheckResult,
 };
 
-const APP_VERSION = "0.2.1";
+const APP_VERSION = "0.3.0";
 const PREFETCH_INITIAL_DELAY_MS = 250;
 const PREFETCH_CONTINUATION_DELAY_MS = 16;
 const PREFETCH_NEARBY_PAGES = 3;
 const PREFETCH_RECOMMENDED_PAGES = 12;
 const PREFETCH_MAXIMUM_PAGES = 30;
 const PREFETCH_CACHE_MAX_BYTES = 64 * 1024 * 1024;
-const DECODED_PAGE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const DECODED_CACHE_BYTES_CURRENT = 64 * 1024 * 1024;
+const DECODED_CACHE_BYTES_NEARBY = 128 * 1024 * 1024;
+const DECODED_CACHE_BYTES_BALANCED = 256 * 1024 * 1024;
+const DECODED_CACHE_BYTES_MAXIMUM = 512 * 1024 * 1024;
 const PAGE_CACHE_BACKTRACK = 2;
 const PAGE_CACHE_MAX_PAGES = 30;
 const MAX_PRINT_JOB_PAGES = 10_000;
@@ -162,12 +164,19 @@ export class PdfReaderUi {
   private readonly tabSwitcherFilter: HTMLInputElement | null;
   private readonly tabSwitcherList: HTMLElement | null;
   private readonly tabContextMenu: HTMLElement | null;
+  private readonly pageContextMenu: HTMLElement | null;
+  private readonly pageCtxSubmenuWrap: HTMLElement | null;
+  private readonly pageCtxSaveTrigger: HTMLButtonElement | null;
+  private readonly pageCtxSaveSubmenu: HTMLElement | null;
   private readonly menuButton: HTMLButtonElement | null;
   private readonly menuPanel: HTMLElement | null;
   private readonly recentMenuWrap: HTMLElement | null;
   private readonly recentTrigger: HTMLButtonElement | null;
   private readonly recentSubmenu: HTMLElement | null;
   private readonly recentList: HTMLElement | null;
+  private readonly exportMenuWrap: HTMLElement | null;
+  private readonly exportTrigger: HTMLButtonElement | null;
+  private readonly exportSubmenu: HTMLElement | null;
   private readonly zoomInButton: HTMLButtonElement | null;
   private readonly zoomOutButton: HTMLButtonElement | null;
   private readonly rotateLeftButton: HTMLButtonElement | null;
@@ -198,7 +207,8 @@ export class PdfReaderUi {
   private tabDragState?: { tabId: string; originIndex: number; startX: number; currentIndex: number };
   private sessionRestoreEnabled = readSessionRestoreEnabled();
   private autoUpdateEnabled = readAutoUpdateEnabled();
-  private readingFilter: ReadingFilter = readReadingFilter();
+  private readingFilter: ReadingFilter = "normal";
+  private sidebarPreferredOpen = true;
   private zoom = 1;
   private rotation: PageRotation = 0;
   private renderMode: RenderMode = readRenderMode();
@@ -302,12 +312,19 @@ export class PdfReaderUi {
     this.tabSwitcherFilter = this.optional<HTMLInputElement>("#tab-switcher-filter");
     this.tabSwitcherList = this.optional("#tab-switcher-list");
     this.tabContextMenu = this.optional("#tab-context-menu");
+    this.pageContextMenu = this.optional("#page-context-menu");
+    this.pageCtxSubmenuWrap = this.optional(".page-ctx-submenu-wrap");
+    this.pageCtxSaveTrigger = this.optional<HTMLButtonElement>("#page-ctx-save-trigger");
+    this.pageCtxSaveSubmenu = this.optional("#page-ctx-save-submenu");
     this.menuButton = this.optional<HTMLButtonElement>("#menu-button");
     this.menuPanel = this.optional("#menu-panel");
     this.recentMenuWrap = this.optional(".recent-menu-wrap");
     this.recentTrigger = this.optional<HTMLButtonElement>("#recent-trigger");
     this.recentSubmenu = this.optional("#recent-submenu");
     this.recentList = this.optional("#recent-list");
+    this.exportMenuWrap = this.optional(".export-menu-wrap");
+    this.exportTrigger = this.optional<HTMLButtonElement>("#export-trigger");
+    this.exportSubmenu = this.optional("#export-submenu");
     this.zoomInButton = this.optional<HTMLButtonElement>("#zoom-in-button");
     this.zoomOutButton = this.optional<HTMLButtonElement>("#zoom-out-button");
     this.rotateLeftButton = this.optional<HTMLButtonElement>("#rotate-left-button");
@@ -349,7 +366,8 @@ export class PdfReaderUi {
     this.wireUpdaterEvents();
     this.renderTabs();
     this.renderRecentMenu();
-    this.applyReadingFilter(this.readingFilter, false);
+    try { this.safeStorage()?.removeItem(READING_FILTER_KEY); } catch { /* ignore */ }
+    this.applyReadingFilter("normal", false);
     this.syncRenderModeSettings();
     this.setupDefaultPdfAssociation();
     this.setupSessionRestoreSettings();
@@ -371,19 +389,55 @@ export class PdfReaderUi {
     this.findToggleButton?.addEventListener("click", () => this.toggleFindBar());
 
     this.menuButton?.addEventListener("click", () => this.setMenuOpen(this.menuPanel?.hidden ?? true));
-    this.recentMenuWrap?.addEventListener("pointerenter", () => this.setRecentMenuOpen(true));
+    this.recentMenuWrap?.addEventListener("pointerenter", () => {
+      this.setExportMenuOpen(false);
+      this.setRecentMenuOpen(true);
+    });
     this.recentMenuWrap?.addEventListener("pointerleave", () => this.setRecentMenuOpen(false));
-    this.recentMenuWrap?.addEventListener("focusin", () => this.setRecentMenuOpen(true));
+    this.recentMenuWrap?.addEventListener("focusin", () => {
+      this.setExportMenuOpen(false);
+      this.setRecentMenuOpen(true);
+    });
     this.recentMenuWrap?.addEventListener("focusout", (event) => {
       const nextTarget = (event as FocusEvent).relatedTarget;
       if (!(nextTarget instanceof Node) || !this.recentMenuWrap?.contains(nextTarget)) this.setRecentMenuOpen(false);
     });
-    this.recentTrigger?.addEventListener("click", () => this.setRecentMenuOpen(true));
+    this.recentTrigger?.addEventListener("click", () => {
+      this.setExportMenuOpen(false);
+      this.setRecentMenuOpen(true);
+    });
     this.recentMenuWrap?.addEventListener("keydown", (event) => {
       if ((event as KeyboardEvent).key === "Escape") {
         event.preventDefault();
         this.setRecentMenuOpen(false);
         this.recentTrigger?.focus();
+      }
+    });
+    this.exportMenuWrap?.addEventListener("pointerenter", () => {
+      if (this.exportTrigger?.disabled) return;
+      this.setRecentMenuOpen(false);
+      this.setExportMenuOpen(true);
+    });
+    this.exportMenuWrap?.addEventListener("pointerleave", () => this.setExportMenuOpen(false));
+    this.exportMenuWrap?.addEventListener("focusin", () => {
+      if (this.exportTrigger?.disabled) return;
+      this.setRecentMenuOpen(false);
+      this.setExportMenuOpen(true);
+    });
+    this.exportMenuWrap?.addEventListener("focusout", (event) => {
+      const nextTarget = (event as FocusEvent).relatedTarget;
+      if (!(nextTarget instanceof Node) || !this.exportMenuWrap?.contains(nextTarget)) this.setExportMenuOpen(false);
+    });
+    this.exportTrigger?.addEventListener("click", () => {
+      if (this.exportTrigger?.disabled) return;
+      this.setRecentMenuOpen(false);
+      this.setExportMenuOpen(this.exportSubmenu?.hidden ?? true);
+    });
+    this.exportMenuWrap?.addEventListener("keydown", (event) => {
+      if ((event as KeyboardEvent).key === "Escape") {
+        event.preventDefault();
+        this.setExportMenuOpen(false);
+        this.exportTrigger?.focus();
       }
     });
     this.optional<HTMLButtonElement>("#clear-recent")?.addEventListener("click", () => this.clearRecentPaths());
@@ -394,7 +448,7 @@ export class PdfReaderUi {
     this.optional<HTMLButtonElement>("#menu-zoom-out")?.addEventListener("click", () => { this.setMenuOpen(false); this.changeZoom(-0.1); });
     this.optional<HTMLButtonElement>("#menu-rotate-left")?.addEventListener("click", () => { this.setMenuOpen(false); this.rotateCurrentView(-90); });
     this.optional<HTMLButtonElement>("#menu-rotate-right")?.addEventListener("click", () => { this.setMenuOpen(false); this.rotateCurrentView(90); });
-    for (const format of ["png", "jpg"] as const) {
+    for (const format of ["png", "jpg", "pdf"] as const) {
       this.optional<HTMLButtonElement>(`#menu-export-${format}`)?.addEventListener("click", () => {
         this.setMenuOpen(false);
         void this.exportCurrentPage(format);
@@ -418,13 +472,21 @@ export class PdfReaderUi {
       button.addEventListener("click", () => this.closeDialog(button.closest("dialog")));
     });
     this.appDocument().querySelectorAll<HTMLButtonElement>("[data-option-info]").forEach((button) => {
-      button.addEventListener("click", () => {
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
         const descriptionId = button.getAttribute("aria-controls");
         if (!descriptionId) return;
         const description = this.optional<HTMLElement>(`#${descriptionId}`);
         if (!description) return;
-        description.hidden = !description.hidden;
-        button.setAttribute("aria-expanded", String(!description.hidden));
+        const cardWrap = button.closest<HTMLElement>(".radio-card-wrap");
+        if (cardWrap) {
+          const nextOpen = !cardWrap.classList.contains("info-open");
+          cardWrap.classList.toggle("info-open", nextOpen);
+          button.setAttribute("aria-expanded", String(nextOpen));
+        } else {
+          description.hidden = !description.hidden;
+          button.setAttribute("aria-expanded", String(!description.hidden));
+        }
       });
     });
     this.appDocument().querySelectorAll<HTMLDialogElement>(".app-dialog").forEach((dialog) => {
@@ -507,11 +569,15 @@ export class PdfReaderUi {
       this.searchListToggle?.setAttribute("aria-expanded", String(show));
     });
 
-    // Context menu & text selection
-    this.appDocument().addEventListener("pointerdown", () => this.hideTabContextMenu());
+    // Context menus & text selection
+    this.appDocument().addEventListener("pointerdown", () => {
+      this.hideTabContextMenu();
+      this.hidePageContextMenu();
+    });
     this.appDocument().addEventListener("keydown", (e) => {
       if ((e as KeyboardEvent).key === "Escape") {
         this.hideTabContextMenu();
+        this.hidePageContextMenu();
         this.setTabSwitcherOpen(false);
       }
     }, true);
@@ -521,12 +587,53 @@ export class PdfReaderUi {
       this.handleTabContextAction(btn.dataset.action!, this.tabContextMenu.dataset.tabId);
     });
     this.tabContextMenu?.addEventListener("pointerdown", (e) => e.stopPropagation());
+
+    this.pageContextMenu?.addEventListener("pointerdown", (e) => e.stopPropagation());
+    this.pageCtxSubmenuWrap?.addEventListener("pointerenter", () => this.setPageCtxSubmenuOpen(true));
+    this.pageCtxSubmenuWrap?.addEventListener("pointerleave", () => this.setPageCtxSubmenuOpen(false));
+    this.pageCtxSaveTrigger?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.setPageCtxSubmenuOpen(this.pageCtxSaveSubmenu?.hidden ?? true);
+    });
+    this.pageContextMenu?.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-page-action]");
+      if (!btn || !this.pageContextMenu?.dataset.pageIndex) return;
+      const targetPage = Number(this.pageContextMenu.dataset.pageIndex);
+      this.handlePageContextAction(btn.dataset.pageAction!, targetPage);
+    });
+    this.viewer.addEventListener("contextmenu", (e) => {
+      if (!this.current || !this.pageContextMenu) return;
+      const me = e as MouseEvent;
+      const target = me.target instanceof Element ? me.target : null;
+      const slot = target?.closest<HTMLElement>(".page-slot");
+      if (!slot) return;
+      me.preventDefault();
+      const idx = Number(slot.dataset.pageIndex ?? this.pageIndex);
+      if (Number.isInteger(idx) && idx >= 0 && idx < this.current.page_count) {
+        this.showPageContextMenu(idx, me.clientX, me.clientY);
+      }
+    });
+    this.thumbnailList?.addEventListener("contextmenu", (e) => {
+      if (!this.current || !this.pageContextMenu) return;
+      const me = e as MouseEvent;
+      const target = me.target instanceof Element ? me.target : null;
+      const card = target?.closest<HTMLElement>(".thumbnail-card");
+      if (!card) return;
+      me.preventDefault();
+      const idx = Number(card.dataset.thumbPage ?? this.pageIndex);
+      if (Number.isInteger(idx) && idx >= 0 && idx < this.current.page_count) {
+        this.showPageContextMenu(idx, me.clientX, me.clientY);
+      }
+    });
     this.appDocument().addEventListener("selectionchange", () => this.scheduleSelectionOverlayUpdate());
     this.viewer.addEventListener("pointermove", (e) => {
       if ((e as PointerEvent).buttons === 1) this.scheduleSelectionOverlayUpdate();
     });
     this.appDocument().addEventListener("pointerup", () => this.updateSelectionOverlay());
-    this.viewer.addEventListener("scroll", () => this.scheduleSelectionOverlayUpdate(), { passive: true });
+    this.viewer.addEventListener("scroll", () => {
+      this.hidePageContextMenu();
+      this.scheduleSelectionOverlayUpdate();
+    }, { passive: true });
     this.appDocument().defaultView?.addEventListener("resize", () => {
       this.syncOverlayLayerLayouts();
       this.scheduleSelectionOverlayUpdate();
@@ -536,7 +643,7 @@ export class PdfReaderUi {
 
   private wireSidebarEvents(): void {
     this.sidebarToggle?.addEventListener("click", () => this.toggleSidebar());
-    this.optional<HTMLButtonElement>("#sidebar-close")?.addEventListener("click", () => this.setSidebarOpen(false));
+    this.optional<HTMLButtonElement>("#sidebar-close")?.addEventListener("click", () => this.setSidebarOpen(false, true));
     this.appDocument().querySelectorAll<HTMLButtonElement>("[data-sidebar-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const tab = btn.dataset.sidebarTab as SidebarTab | undefined;
@@ -702,15 +809,12 @@ export class PdfReaderUi {
   private cycleReadingFilter(): void {
     const order: ReadingFilter[] = ["normal", "dark", "sepia"];
     const next = order[(order.indexOf(this.readingFilter) + 1) % order.length] ?? "normal";
-    this.applyReadingFilter(next, true);
+    this.applyReadingFilter(next, false);
   }
 
-  private applyReadingFilter(filter: ReadingFilter, persist: boolean): void {
+  private applyReadingFilter(filter: ReadingFilter, _persist: boolean): void {
     this.readingFilter = filter;
     this.appDocument().documentElement.dataset.readingFilter = filter;
-    if (persist) {
-      try { this.safeStorage()?.setItem(READING_FILTER_KEY, filter); } catch { /* ignore */ }
-    }
     const labels: Record<ReadingFilter, string> = {
       normal: "Normal",
       dark: "Dark page",
@@ -735,11 +839,12 @@ export class PdfReaderUi {
   // ---------------------------------------------------------------------------
   private toggleSidebar(): void {
     if (!this.navSidebar || !this.current) return;
-    this.setSidebarOpen(this.navSidebar.hidden);
+    this.setSidebarOpen(this.navSidebar.hidden, true);
   }
 
-  private setSidebarOpen(open: boolean): void {
+  private setSidebarOpen(open: boolean, rememberPreference = false): void {
     if (!this.navSidebar) return;
+    if (rememberPreference) this.sidebarPreferredOpen = open;
     const shouldOpen = open && Boolean(this.current);
     this.navSidebar.hidden = !shouldOpen;
     this.sidebarToggle?.setAttribute("aria-expanded", String(shouldOpen));
@@ -852,6 +957,10 @@ export class PdfReaderUi {
       while (this.thumbnailQueue.length > 0) {
         const doc = this.current;
         if (!doc || this.navSidebar?.hidden || this.activeSidebarTab !== "thumbnails") break;
+        if (this.activeRequestToken !== undefined || this.prefetchTask !== undefined) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 100));
+          continue;
+        }
         const pageIndex = this.thumbnailQueue.shift()!;
         if (this.thumbnailUrls.has(pageIndex)) continue;
         const generationToken = this.generationToken;
@@ -885,8 +994,14 @@ export class PdfReaderUi {
             img.alt = `Thumbnail page ${pageIndex + 1}`;
             frame.replaceChildren(img);
           }
-        } catch {
-          // Thumbnail failure is non-fatal.
+        } catch (error) {
+          if (errorMessage(error).includes("Render queue is full")
+            && generationToken === this.generationToken
+            && this.current?.document_id === doc.document_id) {
+            this.thumbnailQueue.unshift(pageIndex);
+            await new Promise<void>((resolve) => setTimeout(resolve, 150));
+          }
+          // Other thumbnail failures are non-fatal.
         }
       }
     } finally {
@@ -1239,13 +1354,97 @@ export class PdfReaderUi {
     if (!this.menuPanel) return;
     this.menuPanel.hidden = !open;
     this.menuButton?.setAttribute("aria-expanded", String(open));
-    if (!open) this.setRecentMenuOpen(false);
+    if (!open) {
+      this.setRecentMenuOpen(false);
+      this.setExportMenuOpen(false);
+    }
   }
 
   private setRecentMenuOpen(open: boolean): void {
     if (!this.recentSubmenu) return;
     this.recentSubmenu.hidden = !open;
     this.recentTrigger?.setAttribute("aria-expanded", String(open));
+  }
+
+  private setExportMenuOpen(open: boolean): void {
+    if (!this.exportSubmenu) return;
+    const shouldOpen = open && !(this.exportTrigger?.disabled ?? false);
+    this.exportSubmenu.hidden = !shouldOpen;
+    this.exportTrigger?.setAttribute("aria-expanded", String(shouldOpen));
+  }
+
+  private setPageCtxSubmenuOpen(open: boolean): void {
+    if (!this.pageCtxSaveSubmenu) return;
+    const shouldOpen = open && !(this.pageCtxSaveTrigger?.disabled ?? false);
+    this.pageCtxSaveSubmenu.hidden = !shouldOpen;
+    this.pageCtxSaveTrigger?.setAttribute("aria-expanded", String(shouldOpen));
+  }
+
+  private showPageContextMenu(pageIndex: number, x: number, y: number): void {
+    const menu = this.pageContextMenu;
+    if (!menu || !this.current) return;
+    this.hideTabContextMenu();
+    this.setMenuOpen(false);
+    menu.dataset.pageIndex = String(pageIndex);
+
+    const canExport = Boolean(this.current && this.bridge.savePageImage && !this.exportingPage);
+    if (this.pageCtxSaveTrigger) this.pageCtxSaveTrigger.disabled = !canExport;
+    menu.querySelectorAll<HTMLButtonElement>("[data-page-action^='export-']").forEach((btn) => {
+      btn.disabled = !canExport;
+    });
+    this.setPageCtxSubmenuOpen(false);
+
+    const copyBtn = this.optional<HTMLButtonElement>("#page-ctx-copy-text");
+    if (copyBtn) {
+      const selected = (this.appDocument().getSelection()?.toString() ?? "").trim();
+      copyBtn.hidden = selected.length === 0;
+    }
+
+    const bookmarkBtn = this.optional<HTMLButtonElement>("#page-ctx-bookmark");
+    if (bookmarkBtn) {
+      const isBookmarked = this.bookmarks.some((b) => b.pageNumber === pageIndex + 1);
+      bookmarkBtn.textContent = isBookmarked ? `Remove bookmark (page ${pageIndex + 1})` : `Bookmark page ${pageIndex + 1}`;
+    }
+
+    const vw = this.appDocument().documentElement.clientWidth || 1024;
+    const vh = this.appDocument().documentElement.clientHeight || 768;
+    menu.hidden = false;
+    const mw = menu.offsetWidth || 200;
+    const mh = menu.offsetHeight || 120;
+    const left = Math.max(8, Math.min(x, vw - mw - 8));
+    const top = Math.max(8, Math.min(y, vh - mh - 8));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    menu.classList.toggle("flip-submenu-left", left + mw + 195 > vw);
+  }
+
+  private hidePageContextMenu(): void {
+    if (!this.pageContextMenu) return;
+    this.pageContextMenu.hidden = true;
+    this.setPageCtxSubmenuOpen(false);
+  }
+
+  private handlePageContextAction(action: string, targetPageIndex: number): void {
+    this.hidePageContextMenu();
+    switch (action) {
+      case "export-jpg":
+        void this.exportCurrentPage("jpg", targetPageIndex);
+        break;
+      case "export-png":
+        void this.exportCurrentPage("png", targetPageIndex);
+        break;
+      case "export-pdf":
+        void this.exportCurrentPage("pdf", targetPageIndex);
+        break;
+      case "copy-text": {
+        const text = this.appDocument().getSelection()?.toString() ?? "";
+        if (text) void navigator.clipboard.writeText(text).catch(() => undefined);
+        break;
+      }
+      case "toggle-bookmark":
+        void this.toggleBookmark(targetPageIndex);
+        break;
+    }
   }
 
   private showTabContextMenu(tabId: string, x: number, y: number): void {
@@ -1742,11 +1941,12 @@ export class PdfReaderUi {
     this.printRangeSummary.textContent = `Pages ${start.toLocaleString()}–${end.toLocaleString()} of ${pageCount.toLocaleString()} · ${end - start + 1} ${(end - start + 1) === 1 ? "page" : "pages"}`;
   }
 
-  private async exportCurrentPage(format: PageImageFormat): Promise<void> {
+  private async exportCurrentPage(format: PageImageFormat, targetPageIndex = this.pageIndex): Promise<void> {
     const doc = this.current;
     const save = this.bridge.savePageImage;
     if (!doc || !save || this.exportingPage) return;
-    const index = this.pageIndex;
+    if (!Number.isInteger(targetPageIndex) || targetPageIndex < 0 || targetPageIndex >= doc.page_count) return;
+    const index = targetPageIndex;
     const generationToken = this.generationToken;
     const isCurrent = () => generationToken === this.generationToken
       && this.current?.document_id === doc.document_id && this.current.generation === doc.generation;
@@ -1755,19 +1955,29 @@ export class PdfReaderUi {
     this.clearError();
     this.status.textContent = "Exporting page…";
     try {
-      const [width, height] = targetDimensions(doc.page_width_points * 2, doc.page_width_points, doc.page_height_points);
-      const buffer = await this.bridge.invoke<ArrayBuffer>("render_page", {
-        requestToken: crypto.randomUUID(), documentId: doc.document_id, generation: doc.generation,
-        pageIndex: index, width, height, zoom: 1,
-      });
-      if (!isCurrent()) return;
-      const parsed = parseRenderResponse(buffer, {
-        documentId: doc.document_id, generation: doc.generation, pageIndex: index,
-        tabId: uuidBytes(doc.document_id),
-      });
-      let data = parsed.png.slice().buffer as ArrayBuffer;
-      if (format === "jpg") data = await encodePageJpeg(data, this.appDocument());
-      if (!isCurrent()) return;
+      let data: ArrayBuffer;
+      if (format === "pdf") {
+        data = await this.bridge.invoke<ArrayBuffer>("export_page_pdf", {
+          documentId: doc.document_id,
+          generation: doc.generation,
+          pageIndex: index,
+        });
+        if (!isCurrent()) return;
+      } else {
+        const [width, height] = targetDimensions(doc.page_width_points * 2, doc.page_width_points, doc.page_height_points);
+        const buffer = await this.bridge.invoke<ArrayBuffer>("render_page", {
+          requestToken: crypto.randomUUID(), documentId: doc.document_id, generation: doc.generation,
+          pageIndex: index, width, height, zoom: 1,
+        });
+        if (!isCurrent()) return;
+        const parsed = parseRenderResponse(buffer, {
+          documentId: doc.document_id, generation: doc.generation, pageIndex: index,
+          tabId: uuidBytes(doc.document_id),
+        });
+        data = parsed.png.slice().buffer as ArrayBuffer;
+        if (format === "jpg") data = await encodePageJpeg(data, this.appDocument());
+        if (!isCurrent()) return;
+      }
       const activeTab = this.tabs.find((tab) => tab.id === this.activeTabId);
       const documentName = activeTab?.name ?? this.currentPath?.split(/[\\/]/).at(-1);
       const saved = await save(format, index + 1, data, documentName);
@@ -1952,6 +2162,7 @@ export class PdfReaderUi {
     this.clearTextLayerState();
     this.clearPageLinksState();
     this.clearSelectionOverlay();
+    this.hidePageContextMenu();
     this.clearThumbnails();
     this.outlineLoaded = false;
     this.outlineItems = [];
@@ -2033,10 +2244,11 @@ export class PdfReaderUi {
       this.pageSize.textContent = result.page_width_points.toFixed(0) + " × " + result.page_height_points.toFixed(0) + " pt";
       this.updateControls();
       this.renderTabs();
-      if (this.navSidebar && !this.navSidebar.hidden) {
-        this.selectSidebarTab(this.activeSidebarTab);
-      }
       await this.showPage(this.pageIndex, true);
+      if (token === this.generationToken && this.current?.document_id === result.document_id
+        && this.navSidebar && this.sidebarPreferredOpen) {
+        this.setSidebarOpen(true, false);
+      }
     } catch (error) {
       if (token === this.generationToken) {
         this.loading.hidden = true;
@@ -2129,14 +2341,16 @@ export class PdfReaderUi {
   // ---------------------------------------------------------------------------
   // Bookmarks
   // ---------------------------------------------------------------------------
-  private async toggleBookmark(): Promise<void> {
+  private async toggleBookmark(targetPageIndex = this.pageIndex): Promise<void> {
     const doc = this.current;
     const path = this.currentPath;
     if (!doc || !path) return;
-    const existing = this.bookmarks.some((bookmark) => bookmark.pageNumber === this.pageIndex + 1);
+    const pageNumber = targetPageIndex + 1;
+    if (pageNumber < 1 || pageNumber > doc.page_count) return;
+    const existing = this.bookmarks.some((bookmark) => bookmark.pageNumber === pageNumber);
     const updated = existing
-      ? this.bookmarks.filter((bookmark) => bookmark.pageNumber !== this.pageIndex + 1)
-      : [...this.bookmarks, { pageNumber: this.pageIndex + 1, label: `Page ${this.pageIndex + 1}` }]
+      ? this.bookmarks.filter((bookmark) => bookmark.pageNumber !== pageNumber)
+      : [...this.bookmarks, { pageNumber, label: `Page ${pageNumber}` }]
         .sort((left, right) => left.pageNumber - right.pageNumber);
     try {
       await this.bookmarkStore.save(path, updated);
@@ -2194,10 +2408,10 @@ export class PdfReaderUi {
     if (this.navSidebar) {
       const isShowingBookmarks = !this.navSidebar.hidden && this.activeSidebarTab === "bookmarks";
       if (isShowingBookmarks) {
-        this.setSidebarOpen(false);
+        this.setSidebarOpen(false, true);
       } else {
         this.activeSidebarTab = "bookmarks";
-        this.setSidebarOpen(true);
+        this.setSidebarOpen(true, true);
       }
       return;
     }
@@ -2209,9 +2423,9 @@ export class PdfReaderUi {
     if (this.navSidebar) {
       if (open) {
         this.activeSidebarTab = "bookmarks";
-        this.setSidebarOpen(true);
+        this.setSidebarOpen(true, true);
       } else if (this.activeSidebarTab === "bookmarks") {
-        this.setSidebarOpen(false);
+        this.setSidebarOpen(false, false);
       }
       return;
     }
@@ -2513,10 +2727,28 @@ export class PdfReaderUi {
   // ---------------------------------------------------------------------------
   // Page Rendering & Bounded Prefetch
   // ---------------------------------------------------------------------------
+  private renderPixelDimensions(doc: OpenPdfResult): [number, number] {
+    const dpr = Math.min(globalThis.devicePixelRatio || 1, 2);
+    const fallbackWidth = Math.max(240, (this.viewer.clientWidth > 200 ? this.viewer.clientWidth - 56 : 1000) * this.zoom);
+    const cssWidth = Math.max(240, this.pageStack.clientWidth || fallbackWidth);
+    const renderScale = this.highQualityRendering ? Math.min(2, Math.max(dpr, 1.5)) : 1;
+    return targetDimensions(cssWidth * renderScale, doc.page_width_points, doc.page_height_points);
+  }
+
+  private decodedCacheLimitBytes(): number {
+    if (this.renderMode === "current") return DECODED_CACHE_BYTES_CURRENT;
+    if (this.renderMode === "nearby") return DECODED_CACHE_BYTES_NEARBY;
+    if (this.renderMode === "balanced") return DECODED_CACHE_BYTES_BALANCED;
+    return DECODED_CACHE_BYTES_MAXIMUM;
+  }
+
   private async showPage(index: number, opening = false, forceRender = false): Promise<void> {
     const doc = this.current;
     if (!doc || index < 0 || index >= doc.page_count) return;
-    if (this.pageIndex !== index) this.prefetchCapacityBlocked = false;
+    if (this.pageIndex !== index) {
+      this.prefetchCapacityBlocked = false;
+      this.prefetchCursor = index + 1;
+    }
     const generationToken = this.generationToken;
     const renderToken = ++this.renderToken;
     this.cancelCurrentRender();
@@ -2559,11 +2791,7 @@ export class PdfReaderUi {
         if (!buffer) {
           const requestToken = crypto.randomUUID();
           this.activeRequestToken = requestToken;
-          const dpr = Math.min(globalThis.devicePixelRatio || 1, 2);
-          const fallbackWidth = Math.max(240, (this.viewer.clientWidth > 200 ? this.viewer.clientWidth - 56 : 1000) * this.zoom);
-          const cssWidth = Math.max(240, this.pageStack.clientWidth || fallbackWidth);
-          const qualityScale = this.highQualityRendering ? 2 : 1;
-          const [width, height] = targetDimensions(cssWidth * dpr * qualityScale, doc.page_width_points, doc.page_height_points);
+          const [width, height] = this.renderPixelDimensions(doc);
           try {
             buffer = await this.bridge.invoke<ArrayBuffer>("render_page", {
               requestToken, documentId: doc.document_id, generation: doc.generation,
@@ -2607,14 +2835,23 @@ export class PdfReaderUi {
     }
   }
 
-  private scheduleNextPagePrefetch(pageIndex: number, doc: OpenPdfResult, generationToken: number, continuation = false): void {
+  private scheduleNextPagePrefetch(
+    pageIndex: number,
+    doc: OpenPdfResult,
+    generationToken: number,
+    continuation = false,
+    delayOverrideMs?: number,
+  ): void {
     this.cancelPrefetch();
     if (this.renderMode === "current" || this.prefetchCapacityBlocked) return;
     const lookAhead = this.lookAheadPageCount();
     const lastPage = Math.min(doc.page_count - 1, pageIndex + lookAhead);
-    if (this.prefetchCursor <= pageIndex || this.prefetchCursor > lastPage) this.prefetchCursor = pageIndex + 1;
+    if (!continuation || this.prefetchCursor <= pageIndex || this.prefetchCursor > lastPage) {
+      this.prefetchCursor = pageIndex + 1;
+    }
     const targetPage = this.nextUncachedPrefetchPage(this.prefetchCursor, lastPage);
     if (targetPage < 0) return;
+    const delayMs = delayOverrideMs ?? (continuation ? PREFETCH_CONTINUATION_DELAY_MS : PREFETCH_INITIAL_DELAY_MS);
     this.prefetchTimer = setTimeout(() => {
       this.prefetchTimer = undefined;
       if (generationToken !== this.generationToken || this.current?.document_id !== doc.document_id
@@ -2625,7 +2862,7 @@ export class PdfReaderUi {
       };
       this.prefetchTask = task;
       task.promise = this.runPrefetch(task, doc);
-    }, continuation ? PREFETCH_CONTINUATION_DELAY_MS : PREFETCH_INITIAL_DELAY_MS);
+    }, delayMs);
   }
 
   private lookAheadPageCount(): number {
@@ -2647,12 +2884,9 @@ export class PdfReaderUi {
   }
 
   private async runPrefetch(task: PrefetchTask, doc: OpenPdfResult): Promise<ArrayBuffer | undefined> {
+    let retryDelayMs: number | undefined;
     try {
-      const dpr = Math.min(globalThis.devicePixelRatio || 1, 2);
-      const fallbackWidth = Math.max(240, (this.viewer.clientWidth > 200 ? this.viewer.clientWidth - 56 : 1000) * this.zoom);
-      const cssWidth = Math.max(240, this.pageStack.clientWidth || fallbackWidth);
-      const qualityScale = this.highQualityRendering ? 2 : 1;
-      const [width, height] = targetDimensions(cssWidth * dpr * qualityScale, doc.page_width_points, doc.page_height_points);
+      const [width, height] = this.renderPixelDimensions(doc);
       const buffer = await this.bridge.invoke<ArrayBuffer>("render_page", {
         requestToken: task.requestToken, documentId: doc.document_id, generation: doc.generation,
         pageIndex: task.pageIndex, width, height, zoom: 1,
@@ -2668,8 +2902,12 @@ export class PdfReaderUi {
       this.cachePageImage(task.pageIndex, parsed, task.generationToken);
       if (!this.pageImages.has(task.pageIndex)) this.prefetchCapacityBlocked = true;
       return undefined;
-    } catch {
-      if (!task.cancelled) this.prefetchCursor = Math.max(this.prefetchCursor, task.pageIndex + 1);
+    } catch (error) {
+      if (!task.cancelled && errorMessage(error).includes("Render queue is full")) {
+        retryDelayMs = 100;
+      } else if (!task.cancelled) {
+        this.prefetchCursor = Math.max(this.prefetchCursor, task.pageIndex + 1);
+      }
       return undefined;
     } finally {
       if (this.prefetchTask === task) this.prefetchTask = undefined;
@@ -2677,7 +2915,7 @@ export class PdfReaderUi {
         && task.generationToken === this.generationToken
         && this.current?.document_id === doc.document_id
         && this.current.generation === doc.generation) {
-        this.scheduleNextPagePrefetch(this.pageIndex, doc, task.generationToken, true);
+        this.scheduleNextPagePrefetch(this.pageIndex, doc, task.generationToken, true, retryDelayMs);
       }
     }
   }
@@ -2737,6 +2975,7 @@ export class PdfReaderUi {
       }
     };
     slot.append(image);
+    this.applyImageRotation(image, pageIndex);
     image.src = objectUrl;
     this.trimPageImageCache(this.cachePageLimit());
     return entry;
@@ -2751,9 +2990,10 @@ export class PdfReaderUi {
   }
 
   private trimPageImageCache(maxPages: number): void {
+    const decodedLimit = this.decodedCacheLimitBytes();
     while (this.pageImages.size > maxPages
       || this.cachedEncodedBytes > PREFETCH_CACHE_MAX_BYTES
-      || this.cachedDecodedBytes > DECODED_PAGE_CACHE_MAX_BYTES) {
+      || this.cachedDecodedBytes > decodedLimit) {
       const candidates = [...this.pageImages.keys()].filter((page) =>
         page !== this.pageIndex && page !== this.renderedPageIndex);
       if (candidates.length === 0) break;
@@ -2838,6 +3078,7 @@ export class PdfReaderUi {
     this.clearTextLayerState();
     this.clearPageLinksState();
     this.clearSelectionOverlay();
+    this.hidePageContextMenu();
     this.clearThumbnails();
     this.outlineLoaded = false;
     this.outlineItems = [];
@@ -2927,9 +3168,12 @@ export class PdfReaderUi {
     if (menuRotateRight) menuRotateRight.disabled = !doc;
     if (menuPrint) menuPrint.disabled = !doc;
     if (this.printButton) this.printButton.disabled = !doc;
-    for (const format of ["png", "jpg"] as const) {
+    const canExport = Boolean(doc && this.bridge.savePageImage && !this.exportingPage);
+    if (this.exportTrigger) this.exportTrigger.disabled = !canExport;
+    if (!canExport) this.setExportMenuOpen(false);
+    for (const format of ["png", "jpg", "pdf"] as const) {
       const button = this.optional<HTMLButtonElement>(`#menu-export-${format}`);
-      if (button) button.disabled = !doc || !this.bridge.savePageImage || this.exportingPage;
+      if (button) button.disabled = !canExport;
     }
     this.previousButton.disabled = !doc || this.pageIndex <= 0;
     this.nextButton.disabled = !doc || this.pageIndex >= doc.page_count - 1;

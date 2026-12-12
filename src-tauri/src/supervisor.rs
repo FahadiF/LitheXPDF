@@ -741,6 +741,52 @@ impl AppState {
         Ok(reply.payload)
     }
 
+    pub async fn export_page_pdf(
+        &self,
+        id: String,
+        generation: u64,
+        page_index: u32,
+    ) -> Result<Vec<u8>, String> {
+        let _operation = self.0.operation.lock().await;
+        let active = self.0.active.lock().await.clone().ok_or("No PDF is open")?;
+        if !active_document_matches(Some(&active), &id, generation) {
+            return Err("Document changed; PDF export request is stale".into());
+        }
+        if page_index >= active.page_count {
+            return Err("Page index is out of range".into());
+        }
+        let mut payload = Vec::with_capacity(28);
+        payload.extend_from_slice(&active.tab);
+        payload.extend_from_slice(&generation.to_be_bytes());
+        payload.extend_from_slice(&page_index.to_be_bytes());
+        let conn = self.connection().await?;
+        let reply = match conn
+            .request(
+                self.request(Kind::ExportPagePdf, payload)?,
+                Duration::from_secs(30),
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                if !conn.alive.load(Ordering::SeqCst) {
+                    self.0.active.lock().await.take();
+                }
+                return Err(error);
+            }
+        };
+        if reply.kind != Kind::ExportedPagePdf
+            || reply.payload.is_empty()
+            || reply.payload.len() > MAX_IMAGE_BYTES
+            || !reply.payload.starts_with(b"%PDF-")
+        {
+            conn.fail("malformed EXPORTED_PAGE_PDF response".into())
+                .await;
+            return Err("Worker returned invalid exported PDF data".into());
+        }
+        Ok(reply.payload)
+    }
+
     pub async fn close_document(&self, id: String, generation: u64) -> Result<(), String> {
         self.cancel_all_renders().await;
         let _operation = self.0.operation.lock().await;
@@ -1197,6 +1243,7 @@ fn expected_reply(kind: Kind) -> Option<Kind> {
         Kind::GetSearchRects => Some(Kind::SearchRects),
         Kind::GetOutline => Some(Kind::Outline),
         Kind::GetPageLinks => Some(Kind::PageLinks),
+        Kind::ExportPagePdf => Some(Kind::ExportedPagePdf),
         _ => None,
     }
 }

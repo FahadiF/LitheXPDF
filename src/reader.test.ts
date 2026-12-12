@@ -42,10 +42,11 @@ describe("bounded render response parsing", () => {
   it("keeps the hidden display override in the stylesheet", () => {
     expect(stylesheet).toMatch(/\[hidden\]\s*\{\s*display:\s*none\s*!important;/);
   });
-  it("uses flex layout for workspace so hiding the sidebar never collapses the viewer", () => {
+  it("uses flex layout for workspace and scales toolbar subtly when maximized", () => {
     expect(stylesheet).toMatch(/\.workspace\s*\{[^}]*display:\s*flex;/s);
     expect(stylesheet).toMatch(/\.viewer\s*\{[^}]*flex:\s*1\s+1\s+auto;/s);
     expect(stylesheet).toMatch(/\.loading-state\s*\{[^}]*display:\s*flex;/s);
+    expect(stylesheet).toMatch(/:root\[data-window-maximized="true"\]\s+\.tool-btn\s+svg/);
   });
   it("rejects stale page, wrong tab, bad length, and invalid bitmap bounds", () => {
     expect(() => parseRenderResponse(pageFrame(1), { documentId: id, generation: 7, pageIndex: 0 })).toThrow(/stale/);
@@ -320,8 +321,39 @@ describe("reader image lifecycle", () => {
     }
   });
 
+  it("preloads 3 pages ahead by default when opening a 7-page document", async () => {
+    vi.useFakeTimers();
+    const calls: number[] = [];
+    let urls = 0;
+    const bridge: ReaderBridge = {
+      pickPdf: async () => null,
+      invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+        if (command === "open_pdf") return { document_id: id, generation: 7, page_count: 7, page_width_points: 612, page_height_points: 792 } as never;
+        if (command === "render_page") {
+          const pageIndex = Number(args?.pageIndex ?? 0);
+          calls.push(pageIndex);
+          return pageFrame(pageIndex, 7, [0x89, 0x50, 0x4e, 0x47], id, 1200, 1553) as never;
+        }
+        return undefined as never;
+      }),
+      createObjectURL: () => `blob:seven-${++urls}`,
+      revokeObjectURL: vi.fn(),
+    };
+    try {
+      const ui = new PdfReaderUi(document, bridge);
+      await ui.open("C:\\seven-pages.pdf");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(calls).toEqual([0, 1, 2, 3]);
+      expect(document.querySelectorAll(".page-image")).toHaveLength(4);
+      await ui.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("stops prefetching when the decoded-image budget cannot hold another page", async () => {
     vi.useFakeTimers();
+    localStorage.setItem("lithexpdf.renderMode.v4", "balanced");
     const calls: number[] = [];
     const revoked: string[] = [];
     let urls = 0;
@@ -342,12 +374,12 @@ describe("reader image lifecycle", () => {
     try {
       const ui = new PdfReaderUi(document, bridge);
       await ui.open("C:\\large-pages.pdf");
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(calls).toEqual([0, 1, 2]);
-      expect(document.querySelectorAll(".page-image")).toHaveLength(2);
-      expect(revoked).toContain("blob:large-3");
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(calls).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(document.querySelectorAll(".page-image")).toHaveLength(8);
+      expect(revoked).toContain("blob:large-9");
       await ui.close();
-      expect(revoked).toHaveLength(3);
+      expect(revoked).toHaveLength(9);
     } finally {
       vi.useRealTimers();
     }
@@ -1001,6 +1033,26 @@ describe("phase 2 protocol parsers and reader workflows", () => {
         <button id="update-close-btn" type="button"></button>
       </dialog>
       <small id="settings-update-status"></small>
+      <div id="page-context-menu" hidden>
+        <div class="page-ctx-submenu-wrap">
+          <button id="page-ctx-save-trigger" type="button"></button>
+          <div id="page-ctx-save-submenu" hidden>
+            <button type="button" data-page-action="export-jpg">Export as JPG</button>
+            <button type="button" data-page-action="export-png">Export as PNG</button>
+            <button type="button" data-page-action="export-pdf">Export as PDF</button>
+          </div>
+        </div>
+        <button id="page-ctx-copy-text" type="button" data-page-action="copy-text" hidden></button>
+        <button id="page-ctx-bookmark" type="button" data-page-action="toggle-bookmark"></button>
+      </div>
+      <div class="export-menu-wrap">
+        <button id="export-trigger" type="button" disabled></button>
+        <div id="export-submenu" hidden>
+          <button id="menu-export-jpg" type="button" disabled></button>
+          <button id="menu-export-png" type="button" disabled></button>
+          <button id="menu-export-pdf" type="button" disabled></button>
+        </div>
+      </div>
       <section id="viewer">
         <div id="loading-state" hidden></div>
         <div id="page-stack" hidden><img id="page-image" hidden></div>
@@ -1198,17 +1250,27 @@ describe("phase 2 protocol parsers and reader workflows", () => {
     hotspots[0]!.click();
     await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>("#page-number")?.value).toBe("4"));
 
-    // Open sidebar and switch to outline tab
-    document.querySelector<HTMLButtonElement>("#sidebar-toggle")!.click();
+    // Sidebar is open by default when a document opens
+    const sidebar = document.querySelector<HTMLElement>("#nav-sidebar")!;
+    expect(sidebar.hidden).toBe(false);
+
+    // Switch to outline tab and jump via outline item
     document.querySelector<HTMLButtonElement>('[data-sidebar-tab="outline"]')!.click();
     await vi.waitFor(() => expect(document.querySelector(".outline-item-btn")?.textContent).toContain("Appendix"));
     document.querySelector<HTMLButtonElement>(".outline-item-btn")!.click();
     await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>("#page-number")?.value).toBe("5"));
+
+    // Toggling sidebar button hides and re-shows it
+    document.querySelector<HTMLButtonElement>("#sidebar-toggle")!.click();
+    expect(sidebar.hidden).toBe(true);
+    document.querySelector<HTMLButtonElement>("#sidebar-toggle")!.click();
+    expect(sidebar.hidden).toBe(false);
     await ui.close();
   });
 
-  it("cycles reading page filters and persists the selection", () => {
+  it("starts reading page filter in normal mode by default and cycles manually", () => {
     const storage = mountFullPhase2Dom();
+    storage.set("lithexpdf.readingFilter.v1", "sepia");
     const bridge: ReaderBridge = {
       pickPdf: async () => null,
       invoke: vi.fn(async () => undefined as never),
@@ -1219,15 +1281,15 @@ describe("phase 2 protocol parsers and reader workflows", () => {
 
     expect(document.documentElement.dataset.readingFilter).toBe("normal");
     expect(badge.hidden).toBe(true);
+    expect(storage.get("lithexpdf.readingFilter.v1")).toBeUndefined();
 
     toggle.click();
     expect(document.documentElement.dataset.readingFilter).toBe("dark");
     expect(badge.hidden).toBe(false);
-    expect(storage.get("lithexpdf.readingFilter.v1")).toBe("dark");
 
     toggle.click();
     expect(document.documentElement.dataset.readingFilter).toBe("sepia");
-    expect(storage.get("lithexpdf.readingFilter.v1")).toBe("sepia");
+    expect(storage.get("lithexpdf.readingFilter.v1")).toBeUndefined();
 
     toggle.click();
     expect(document.documentElement.dataset.readingFilter).toBe("normal");
@@ -1274,5 +1336,56 @@ describe("phase 2 protocol parsers and reader workflows", () => {
 
     document.querySelector<HTMLButtonElement>("#update-skip")!.click();
     expect(storage.get("lithexpdf.skippedUpdateVersion.v1")).toBe("0.3.0");
+  });
+
+  it("exports single page as PDF from menu and replaces right-click context menu on pages and thumbnails", async () => {
+    mountFullPhase2Dom();
+    const savePageImage = vi.fn(async () => true);
+    const pdfBytes = new TextEncoder().encode("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF").buffer;
+    const bridge: ReaderBridge = {
+      pickPdf: async () => null,
+      savePageImage,
+      invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+        if (command === "open_pdf") {
+          return { document_id: String(args?.documentId ?? id), generation: 7, page_count: 3, page_width_points: 600, page_height_points: 800 } as never;
+        }
+        if (command === "render_page") {
+          return pageFrame(Number(args?.pageIndex ?? 0), 7, undefined, String(args?.documentId ?? id)) as never;
+        }
+        if (command === "export_page_pdf") {
+          return pdfBytes as never;
+        }
+        return undefined as never;
+      }),
+      createObjectURL: () => "blob:ctx-export",
+      revokeObjectURL: vi.fn(),
+    };
+
+    const ui = new PdfReaderUi(document, bridge);
+    await ui.open("C:\\Docs\\manual.pdf");
+
+    // Main menu "Save page as -> Export as PDF"
+    const menuPdfBtn = document.querySelector<HTMLButtonElement>("#menu-export-pdf")!;
+    expect(menuPdfBtn.disabled).toBe(false);
+    menuPdfBtn.click();
+    await vi.waitFor(() => expect(savePageImage).toHaveBeenCalledWith("pdf", 1, pdfBytes, "manual.pdf"));
+    expect(bridge.invoke).toHaveBeenCalledWith("export_page_pdf", expect.objectContaining({ pageIndex: 0 }));
+
+    // Right-click on thumbnail for page 2 opens custom page context menu and prevents default browser menu
+    const thumb2 = document.querySelector<HTMLElement>('.thumbnail-card[data-thumb-page="1"]')!;
+    const ctxEvent = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 80, clientY: 160 });
+    thumb2.dispatchEvent(ctxEvent);
+    expect(ctxEvent.defaultPrevented).toBe(true);
+
+    const ctxMenu = document.querySelector<HTMLElement>("#page-context-menu")!;
+    expect(ctxMenu.hidden).toBe(false);
+    expect(ctxMenu.dataset.pageIndex).toBe("1");
+
+    // Clicking Export as PDF from right-click menu exports page 2 (index 1)
+    ctxMenu.querySelector<HTMLButtonElement>('[data-page-action="export-pdf"]')!.click();
+    await vi.waitFor(() => expect(savePageImage).toHaveBeenCalledWith("pdf", 2, pdfBytes, "manual.pdf"));
+    expect(bridge.invoke).toHaveBeenCalledWith("export_page_pdf", expect.objectContaining({ pageIndex: 1 }));
+    expect(ctxMenu.hidden).toBe(true);
+    await ui.close();
   });
 });

@@ -36,6 +36,7 @@ pub enum Kind {
     GetSearchRects = 0x0008,
     GetOutline = 0x0009,
     GetPageLinks = 0x000a,
+    ExportPagePdf = 0x000b,
     Ready = 0x8001,
     Ack = 0x8002,
     Page = 0x8003,
@@ -45,6 +46,7 @@ pub enum Kind {
     SearchRects = 0x8007,
     Outline = 0x8008,
     PageLinks = 0x8009,
+    ExportedPagePdf = 0x800a,
     Error = 0x80ff,
 }
 
@@ -64,6 +66,7 @@ impl TryFrom<u16> for Kind {
             0x0008 => Ok(Self::GetSearchRects),
             0x0009 => Ok(Self::GetOutline),
             0x000a => Ok(Self::GetPageLinks),
+            0x000b => Ok(Self::ExportPagePdf),
             0x8001 => Ok(Self::Ready),
             0x8002 => Ok(Self::Ack),
             0x8003 => Ok(Self::Page),
@@ -73,6 +76,7 @@ impl TryFrom<u16> for Kind {
             0x8007 => Ok(Self::SearchRects),
             0x8008 => Ok(Self::Outline),
             0x8009 => Ok(Self::PageLinks),
+            0x800a => Ok(Self::ExportedPagePdf),
             0x80ff => Ok(Self::Error),
             _ => Err(ProtocolError::UnknownKind(value)),
         }
@@ -148,7 +152,7 @@ fn validate_request_id(kind: Kind, id: u64) -> Result<(), ProtocolError> {
 }
 
 fn payload_limit(kind: Kind) -> usize {
-    if kind == Kind::Page {
+    if kind == Kind::Page || kind == Kind::ExportedPagePdf {
         MAX_RESULT_PAYLOAD
     } else if kind == Kind::TextLayer {
         MAX_TEXT_LAYER_BYTES

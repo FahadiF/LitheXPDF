@@ -115,6 +115,7 @@ fn image_extension(format: &str, bytes: &[u8]) -> Result<&'static str, String> {
     match format {
         "png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => Ok("png"),
         "jpg" if bytes.starts_with(&[0xff, 0xd8, 0xff]) => Ok("jpg"),
+        "pdf" if bytes.starts_with(b"%PDF-") => Ok("pdf"),
         _ => Err("Invalid image format or image data".into()),
     }
 }
@@ -204,10 +205,10 @@ async fn save_page_image(
         .map(str::to_owned);
     let data = bytes.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let label = if extension == "png" {
-            "PNG image"
-        } else {
-            "JPEG image"
+        let label = match extension {
+            "png" => "PNG image",
+            "pdf" => "PDF document",
+            _ => "JPEG image",
         };
         let suggested_name = export_file_name(document_name.as_deref(), page, extension);
         let Some(path) = app
@@ -381,6 +382,19 @@ async fn get_page_links(
 }
 
 #[tauri::command]
+async fn export_page_pdf(
+    state: tauri::State<'_, AppState>,
+    document_id: String,
+    generation: u64,
+    page_index: u32,
+) -> Result<tauri::ipc::Response, String> {
+    state
+        .export_page_pdf(document_id, generation, page_index)
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
+#[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
     updater::open_external_url(url).await
 }
@@ -448,6 +462,7 @@ pub fn run() {
             get_search_rects,
             get_outline,
             get_page_links,
+            export_page_pdf,
             open_external_url,
             check_for_updates,
             download_and_launch_update,
@@ -486,6 +501,7 @@ mod tests {
     fn accepts_matching_image_signatures() {
         assert_eq!(image_extension("png", PNG_MAGIC).unwrap(), "png");
         assert_eq!(image_extension("jpg", JPEG_MAGIC).unwrap(), "jpg");
+        assert_eq!(image_extension("pdf", b"%PDF-1.7\n").unwrap(), "pdf");
     }
 
     #[test]

@@ -52,9 +52,10 @@ by its payload:
 Message kinds are `OPEN=0x0001`, `RENDER=0x0002`, `CLOSE=0x0003`,
 `SHUTDOWN=0x0004`, `SEARCH=0x0005`, `PRINT=0x0006`, `GET_TEXT_LAYER=0x0007`,
 `GET_SEARCH_RECTS=0x0008`, `GET_OUTLINE=0x0009`, `GET_PAGE_LINKS=0x000a`,
+`EXPORT_PAGE_PDF=0x000b`,
 `READY=0x8001`, `ACK=0x8002`, `PAGE=0x8003`, `SEARCH_RESULTS=0x8004`,
 `PRINT_RESULT=0x8005`, `TEXT_LAYER=0x8006`, `SEARCH_RECTS=0x8007`,
-`OUTLINE=0x8008`, `PAGE_LINKS=0x8009`, and `ERROR=0x80ff`. `READY` is the
+`OUTLINE=0x8008`, `PAGE_LINKS=0x8009`, `EXPORTED_PAGE_PDF=0x800a`, and `ERROR=0x80ff`. `READY` is the
 first worker frame and uses request ID zero;
 all other request/reply frames use the originating nonzero request ID.
 `OPEN` payload is tab ID (16 bytes), generation (u64), UTF-8 path length
@@ -94,6 +95,10 @@ u16, utf8 title)`.
 count (u32, max 500), and `count` entries `(kind: u8, x: f32, y: f32, w: f32,
 h: f32, target)` where `kind=1` has `target_page: u32` and `kind=2` has
 `uri_len: u16 + utf8 uri`.
+
+`EXPORT_PAGE_PDF` carries tab ID (16), generation (u64), and page index (u32).
+`EXPORTED_PAGE_PDF` returns a lossless single-page PDF document extracted via
+PDFium within the 32 MiB result payload cap (validated to start with `%PDF-`).
 
 `SEARCH` carries tab ID (16 bytes), generation (u64), flags (u8), query length
 (u16), and exactly that many UTF-8 query bytes. Flag bit 0 requests a
@@ -243,9 +248,10 @@ writer with a hard 32 MiB output cap. If the cap is exceeded, abort encoding,
 discard partial output, and return `IMAGE_TOO_LARGE`; do not retry at a larger
 size or stream an unbounded response. Keep at most one result awaiting the
 frontend. The frontend may retain validated page images only for the active
-document, with independent 64 MiB encoded-PNG and estimated decoded-RGBA caps,
-and a 30-image total limit. The mode-specific forward look-ahead is 0, 3, 12
-(default), or up to 30 pages; two previous pages may also remain cached. A
+document, with a 64 MiB encoded-PNG cap, mode-scaled estimated decoded-RGBA caps
+(64 / 128 / 256 / 512 MiB), and a 30-image total limit. The mode-specific forward
+look-ahead is 0, 3 (default), 12, or up to 30 pages; two previous pages may also
+remain cached. A
 response above the protocol's 32 MiB image cap is rejected and is not cached.
 After the initial image is installed, preloading starts after 250 ms and fills
 the selected window serially, waiting 16 ms between successful renders. Each

@@ -3,7 +3,7 @@ import type { BookmarkStore } from "./bookmarks";
 
 export type RenderMode = "current" | "nearby" | "balanced" | "maximum";
 export type PageRotation = 0 | 90 | 180 | 270;
-export type PageImageFormat = "png" | "jpg";
+export type PageImageFormat = "png" | "jpg" | "pdf";
 export type PrintScope = "currentPage" | "allPages" | "range";
 export type ReadingFilter = "normal" | "dark" | "sepia";
 export type SidebarTab = "thumbnails" | "outline" | "bookmarks";

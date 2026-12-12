@@ -1,7 +1,7 @@
 # LitheXPDF Roadmap
 
 This document tracks feature milestones, planned work, and long-term goals.
-Current stable release: **v0.2.1**
+Current stable release: **v0.3.0**
 
 ---
 
@@ -38,17 +38,14 @@ Current stable release: **v0.2.1**
 - **Smooth bordered text selection** — continuous per-line light-blue overlay with 1px outline, word-level span coalescing (double-click word selection), percentage positioning across resize/zoom/rotation, and strict cross-tab cache isolation
 - **UI & licensing polish** — GNU GPLv3 license migration, redesigned About and Options dialogs, and dynamic Cargo version synchronization
 
----
-
-## In Development (Phase 2 — Implemented on `main`)
-
-### Navigation, Search, Security, Updates & UI Redesign
-- **Redesigned reader UI** — single-row 50px top bar with grouped controls, tabbed Preferences modal (`Rendering`, `Reading & Session`, `Updates`, `Windows`), Keyboard Shortcuts cheatsheet (`F1` / `?`), and tab-bar overflow scroll + searchable All-Tabs switcher
-- **Collapsible left navigation sidebar (`Ctrl+B`)** — lazy-rendered bounded page thumbnails (24-image LRU), PDF Table of Contents (outline tree), and unified bookmarks pane
+### v0.3.0 — UI Redesign, Navigation Sidebar, Search Highlights, Encrypted PDFs & Updater (Windows x64 + x86)
+- **Redesigned reader UI** — single-row top bar with grouped controls (subtle scale-up when maximized), tabbed Preferences modal (`Rendering`, `Reading & Session`, `Updates`, `Windows`), Keyboard Shortcuts cheatsheet (`F1` / `?`), and tab-bar overflow scroll + searchable All-Tabs switcher
+- **Collapsible navigation sidebar (`Ctrl+B`, open by default)** — lazy-rendered bounded page thumbnails (24-image LRU), PDF Table of Contents (outline tree), and unified bookmarks pane
 - **On-page search highlighting** — floating `Ctrl+F` Find bar with yellow match overlays, orange active-match focus scrolling, Next/Prev (`Enter`/`Shift+Enter`/`F3`), and expandable match list
 - **Clickable PDF hyperlinks** — internal page destinations and validated external `http(s)`/`mailto` links
 - **Encrypted PDF support** — password unlock dialog with incorrect-password retry and clean cancel handling
-- **Reading Page Filters** — non-destructive `Normal`, `Dark page`, and `Warm sepia` page filters
+- **Reading Page Filters** — non-destructive `Normal` (default), `Dark page`, and `Warm sepia` page filters toggled manually per session
+- **Background page preloading & Preferences UX** — defaults to Standard (3 pages ahead) with corrected display-density scaling, mode-aware decoded cache budgets, clear page-scrolling speed/RAM badges, and hover/click `(i)` details
 - **In-app GitHub Releases updater** — native Windows WinHTTP client checking latest releases at startup (configurable) or manually, with strict GitHub host allowlist, MSI magic-byte validation, and architecture-matched `x64`/`x86` installer download & launch
 - **Performance & CI upgrades** — Fast/Sub PNG worker encoding, Rust-side word coalescing in `GET_TEXT_LAYER`, debounced smooth zoom + `Ctrl+Wheel`, modularized TypeScript architecture, and automated `windows-x86` CI builds
 

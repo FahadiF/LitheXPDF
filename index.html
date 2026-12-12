@@ -60,18 +60,29 @@
                   <div id="recent-list" class="recent-list"><p class="recent-empty">No recent PDFs</p></div>
                 </div>
               </div>
-              <button id="menu-export-png" class="menu-item" type="button" role="menuitem" disabled>
-                <span class="menu-icon" aria-hidden="true">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-                </span>
-                <span class="menu-label">Export page as PNG…</span>
-              </button>
-              <button id="menu-export-jpg" class="menu-item" type="button" role="menuitem" disabled>
-                <span class="menu-icon" aria-hidden="true">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-                </span>
-                <span class="menu-label">Export page as JPEG…</span>
-              </button>
+              <div class="export-menu-wrap">
+                <button id="export-trigger" class="menu-item export-trigger" type="button" role="menuitem" aria-expanded="false" aria-controls="export-submenu" disabled>
+                  <span class="menu-icon" aria-hidden="true">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+                  </span>
+                  <span class="menu-label">Save page as</span>
+                  <span class="submenu-arrow" aria-hidden="true">›</span>
+                </button>
+                <div id="export-submenu" class="export-submenu" role="menu" hidden>
+                  <button id="menu-export-jpg" class="menu-item" type="button" role="menuitem" disabled>
+                    <span class="export-format-badge" aria-hidden="true">JPG</span>
+                    <span class="menu-label">Export as JPG</span>
+                  </button>
+                  <button id="menu-export-png" class="menu-item" type="button" role="menuitem" disabled>
+                    <span class="export-format-badge" aria-hidden="true">PNG</span>
+                    <span class="menu-label">Export as PNG</span>
+                  </button>
+                  <button id="menu-export-pdf" class="menu-item" type="button" role="menuitem" disabled>
+                    <span class="export-format-badge export-format-badge-pdf" aria-hidden="true">PDF</span>
+                    <span class="menu-label">Export as PDF</span>
+                  </button>
+                </div>
+              </div>
               <button id="menu-print" class="menu-item" type="button" role="menuitem" disabled>
                 <span class="menu-icon" aria-hidden="true">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
@@ -273,6 +284,33 @@
         <button class="tab-ctx-item" type="button" role="menuitem" data-action="open-in-explorer">Show in Explorer</button>
       </div>
 
+      <!-- Page / thumbnail right-click context menu -->
+      <div id="page-context-menu" class="tab-context-menu page-context-menu" role="menu" hidden aria-label="Page options">
+        <div class="page-ctx-submenu-wrap">
+          <button id="page-ctx-save-trigger" class="tab-ctx-item page-ctx-trigger" type="button" role="menuitem" aria-expanded="false" aria-controls="page-ctx-save-submenu">
+            <span>Save page as</span>
+            <span class="submenu-arrow" aria-hidden="true">›</span>
+          </button>
+          <div id="page-ctx-save-submenu" class="page-ctx-submenu" role="menu" hidden>
+            <button class="tab-ctx-item page-ctx-export-item" type="button" role="menuitem" data-page-action="export-jpg">
+              <span class="export-format-badge" aria-hidden="true">JPG</span>
+              <span>Export as JPG</span>
+            </button>
+            <button class="tab-ctx-item page-ctx-export-item" type="button" role="menuitem" data-page-action="export-png">
+              <span class="export-format-badge" aria-hidden="true">PNG</span>
+              <span>Export as PNG</span>
+            </button>
+            <button class="tab-ctx-item page-ctx-export-item" type="button" role="menuitem" data-page-action="export-pdf">
+              <span class="export-format-badge export-format-badge-pdf" aria-hidden="true">PDF</span>
+              <span>Export as PDF</span>
+            </button>
+          </div>
+        </div>
+        <button id="page-ctx-copy-text" class="tab-ctx-item" type="button" role="menuitem" data-page-action="copy-text" hidden>Copy selected text</button>
+        <div class="tab-ctx-sep" role="separator"></div>
+        <button id="page-ctx-bookmark" class="tab-ctx-item" type="button" role="menuitem" data-page-action="toggle-bookmark">Bookmark page</button>
+      </div>
+
       <span id="document-name" hidden></span>
 
       <div class="workspace">
@@ -465,28 +503,64 @@
 
             <fieldset class="render-options">
               <legend>Background page preloading</legend>
-              <label class="radio-card">
-                <input type="radio" name="render-mode" value="current" />
-                <span><strong>On demand</strong><small>Lowest memory footprint; renders only the active page.</small></span>
-              </label>
-              <label class="radio-card">
-                <input type="radio" name="render-mode" value="nearby" />
-                <span><strong>Light · 3 pages ahead</strong><small>Small rolling decoded window for light laptops.</small></span>
-              </label>
-              <label class="radio-card">
-                <input type="radio" name="render-mode" value="balanced" />
-                <span><strong>Recommended · 12 pages ahead</strong><small>Smooth continuous scrolling with bounded cache limits.</small></span>
-              </label>
-              <label class="radio-card">
-                <input type="radio" name="render-mode" value="maximum" />
-                <span><strong>Maximum · up to 30 cached pages</strong><small>Widest rolling buffer for rapid skimming across large PDFs.</small></span>
-              </label>
+              <div class="radio-card-wrap">
+                <div class="radio-card-row">
+                  <label class="radio-card">
+                    <input type="radio" name="render-mode" value="current" />
+                    <span class="radio-card-copy">
+                      <strong>On demand · 0 pages ahead</strong>
+                      <span class="option-speed-tag">Loads pages on scroll · Lowest RAM</span>
+                    </span>
+                  </label>
+                  <button class="option-info-btn" type="button" aria-label="About On demand preloading" aria-controls="preload-info-current" aria-expanded="false" data-option-info>i</button>
+                </div>
+                <p id="preload-info-current" class="option-info-detail">Renders only the PDF page currently on screen. Uses the least memory, with a brief pause when scrolling to new pages.</p>
+              </div>
+              <div class="radio-card-wrap">
+                <div class="radio-card-row">
+                  <label class="radio-card">
+                    <input type="radio" name="render-mode" value="nearby" checked />
+                    <span class="radio-card-copy">
+                      <strong>Standard (Default) · 3 pages ahead</strong>
+                      <span class="option-speed-tag option-speed-tag-default">Fast page scrolling · Low RAM</span>
+                    </span>
+                  </label>
+                  <button class="option-info-btn" type="button" aria-label="About Standard 3-page preloading" aria-controls="preload-info-nearby" aria-expanded="false" data-option-info>i</button>
+                </div>
+                <p id="preload-info-nearby" class="option-info-detail">Preloads the next 3 PDF pages in the background while you read. Smooth scrolling with low memory use.</p>
+              </div>
+              <div class="radio-card-wrap">
+                <div class="radio-card-row">
+                  <label class="radio-card">
+                    <input type="radio" name="render-mode" value="balanced" />
+                    <span class="radio-card-copy">
+                      <strong>Extended · 12 pages ahead</strong>
+                      <span class="option-speed-tag">Faster page scrolling · More RAM</span>
+                    </span>
+                  </label>
+                  <button class="option-info-btn" type="button" aria-label="About Extended 12-page preloading" aria-controls="preload-info-balanced" aria-expanded="false" data-option-info>i</button>
+                </div>
+                <p id="preload-info-balanced" class="option-info-detail">Preloads up to 12 PDF pages ahead in the background for uninterrupted scrolling across longer documents.</p>
+              </div>
+              <div class="radio-card-wrap">
+                <div class="radio-card-row">
+                  <label class="radio-card">
+                    <input type="radio" name="render-mode" value="maximum" />
+                    <span class="radio-card-copy">
+                      <strong>Maximum · up to 30 pages ahead</strong>
+                      <span class="option-speed-tag">Fastest page scrolling · Highest RAM</span>
+                    </span>
+                  </label>
+                  <button class="option-info-btn" type="button" aria-label="About Maximum 30-page preloading" aria-controls="preload-info-maximum" aria-expanded="false" data-option-info>i</button>
+                </div>
+                <p id="preload-info-maximum" class="option-info-detail">Keeps up to 30 PDF pages preloaded in a rolling buffer for instant skimming through large PDFs.</p>
+              </div>
             </fieldset>
 
             <div class="settings-info">
               <button class="info-toggle" type="button" aria-label="More about image cache limits" aria-controls="cache-info" aria-expanded="false" data-option-info>i</button>
-              <span class="settings-info-label">Cache memory policy (64 MiB hard cap)</span>
-              <p id="cache-info" class="choice-info" hidden>Only the active tab keeps PDFium open; background tabs store metadata only. The active cache is capped at 64 MiB encoded, 64 MiB estimated decoded pixels, and 30 page images.</p>
+              <span class="settings-info-label">Cache memory policy (bounded active-tab cache)</span>
+              <p id="cache-info" class="choice-info" hidden>Only the active tab keeps PDFium open; background tabs store lightweight metadata only. Active-tab caches enforce a 64 MiB encoded PNG cap, mode-scaled decoded pixel caps, and a 30-page ceiling.</p>
             </div>
           </section>
 
@@ -653,7 +727,7 @@
           <h2 id="about-title">LitheXPDF</h2>
           <p>Fast, lightweight Windows PDF reader built with Rust.</p>
         </div>
-        <div class="about-version"><span>VERSION</span><strong id="app-version">0.2.1</strong></div>
+        <div class="about-version"><span>VERSION</span><strong id="app-version">0.3.0</strong></div>
         <button class="icon-button about-close" type="button" data-dialog-close aria-label="Close about">×</button>
       </header>
       <section class="about-content" aria-label="Project information">

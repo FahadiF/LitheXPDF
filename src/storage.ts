@@ -3,7 +3,7 @@ import type { PageRotation, ReadingFilter, RenderMode } from "./types";
 export const MAX_TABS = 100;
 export const MAX_RECENT_FILES = 10;
 export const RECENT_STORAGE_KEY = "lithexpdf.recent";
-export const RENDER_MODE_STORAGE_KEY = "lithexpdf.renderMode.v3";
+export const RENDER_MODE_STORAGE_KEY = "lithexpdf.renderMode.v4";
 export const RENDER_QUALITY_STORAGE_KEY = "lithexpdf.renderQuality.v1";
 export const DEFAULT_PDF_STARTUP_PROMPT_KEY = "lithexpdf.defaultPdfStartupPrompt.v1";
 export const DEFAULT_PDF_FIRST_RUN_SEEN_KEY = "lithexpdf.defaultPdfFirstRunSeen.v1";
@@ -36,9 +36,9 @@ export function readRenderMode(): RenderMode {
     const value = globalThis.localStorage?.getItem(RENDER_MODE_STORAGE_KEY);
     return value === "current" || value === "nearby" || value === "balanced" || value === "maximum"
       ? value
-      : "balanced";
+      : "nearby";
   } catch {
-    return "balanced";
+    return "nearby";
   }
 }
 

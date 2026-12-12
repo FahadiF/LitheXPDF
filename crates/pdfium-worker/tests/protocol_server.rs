@@ -486,18 +486,34 @@ fn worker_handles_phase2_text_layer_search_rects_outline_and_links() {
         Frame {
             kind: Kind::GetPageLinks,
             request_id: 5,
-            payload: page0,
+            payload: page0.clone(),
         },
     );
     let links = read_frame(&mut out);
     assert_eq!(links.kind, Kind::PageLinks);
     assert!(links.payload.len() >= 4);
 
+    // EXPORT_PAGE_PDF for page 1 (second page)
+    let mut page1 = tab.to_vec();
+    page1.extend_from_slice(&generation.to_be_bytes());
+    page1.extend_from_slice(&1u32.to_be_bytes());
+    send(
+        &mut child,
+        Frame {
+            kind: Kind::ExportPagePdf,
+            request_id: 6,
+            payload: page1,
+        },
+    );
+    let exported_pdf = read_frame(&mut out);
+    assert_eq!(exported_pdf.kind, Kind::ExportedPagePdf);
+    assert!(exported_pdf.payload.starts_with(b"%PDF-"));
+
     send(
         &mut child,
         Frame {
             kind: Kind::Shutdown,
-            request_id: 6,
+            request_id: 7,
             payload: vec![],
         },
     );

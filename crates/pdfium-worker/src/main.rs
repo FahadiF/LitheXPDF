@@ -142,6 +142,7 @@ impl WorkerSession {
             Kind::GetSearchRects => self.get_search_rects(payload),
             Kind::GetOutline => self.get_outline(payload),
             Kind::GetPageLinks => self.get_page_links(payload),
+            Kind::ExportPagePdf => self.export_page_pdf(payload),
             _ => Err((2, format!("message kind {kind:?} is not a worker request"))),
         }
     }
@@ -851,6 +852,50 @@ impl WorkerSession {
         }
         response[0..4].copy_from_slice(&written.to_be_bytes());
         Ok((Kind::PageLinks, response))
+    }
+
+    fn export_page_pdf(&mut self, payload: &[u8]) -> Result<(Kind, Vec<u8>), (u16, String)> {
+        if payload.len() != 28 {
+            return Err((4, "EXPORT_PAGE_PDF payload must be 28 bytes".into()));
+        }
+        let tab_id: [u8; 16] = payload[..16]
+            .try_into()
+            .map_err(|_| (4, "invalid tab identifier".into()))?;
+        let generation = read_u64(payload, 16).map_err(protocol_err)?;
+        let page_index = read_u32(payload, 24).map_err(protocol_err)?;
+        if self.identity != Some((tab_id, generation)) {
+            return Err((
+                6,
+                "EXPORT_PAGE_PDF does not match the active document".into(),
+            ));
+        }
+        let document = self
+            .document
+            .as_ref()
+            .ok_or_else(|| (6, "no document is open".into()))?;
+        let page_count = document.pages().len() as u32;
+        if page_index >= page_count {
+            return Err((4, "page index is out of range".into()));
+        }
+        let page_idx = i32::try_from(page_index)
+            .map_err(|_| (4, "page index exceeds PDF export range".into()))?;
+        let mut exported = self
+            .pdfium
+            .create_new_pdf()
+            .map_err(|e| (7, format!("could not initialize exported PDF: {e}")))?;
+        exported
+            .pages_mut()
+            .copy_page_from_document(document, page_idx, 0)
+            .map_err(|e| (7, format!("could not copy page {page_index}: {e}")))?;
+        let mut output = BoundedVec::new(MAX_IMAGE_BYTES);
+        exported
+            .save_to_writer(&mut output)
+            .map_err(|e| (8, format!("could not serialize exported PDF page: {e}")))?;
+        drop(exported);
+        if output.bytes.is_empty() || !output.bytes.starts_with(b"%PDF-") {
+            return Err((8, "PDFium produced an invalid single-page PDF".into()));
+        }
+        Ok((Kind::ExportedPagePdf, output.bytes))
     }
 }
 
