@@ -50,13 +50,18 @@ by its payload:
 | 20 | length | Payload | Kind-specific binary fields |
 
 Message kinds are `OPEN=0x0001`, `RENDER=0x0002`, `CLOSE=0x0003`,
-`SHUTDOWN=0x0004`, `SEARCH=0x0005`, `PRINT=0x0006`, `READY=0x8001`,
-`ACK=0x8002`, `PAGE=0x8003`, `SEARCH_RESULTS=0x8004`,
-`PRINT_RESULT=0x8005`, and `ERROR=0x80ff`. `READY` is the
+`SHUTDOWN=0x0004`, `SEARCH=0x0005`, `PRINT=0x0006`, `GET_TEXT_LAYER=0x0007`,
+`GET_SEARCH_RECTS=0x0008`, `GET_OUTLINE=0x0009`, `GET_PAGE_LINKS=0x000a`,
+`READY=0x8001`, `ACK=0x8002`, `PAGE=0x8003`, `SEARCH_RESULTS=0x8004`,
+`PRINT_RESULT=0x8005`, `TEXT_LAYER=0x8006`, `SEARCH_RECTS=0x8007`,
+`OUTLINE=0x8008`, `PAGE_LINKS=0x8009`, and `ERROR=0x80ff`. `READY` is the
 first worker frame and uses request ID zero;
 all other request/reply frames use the originating nonzero request ID.
 `OPEN` payload is tab ID (16 bytes), generation (u64), UTF-8 path length
-(u32), then exactly that many path bytes. `RENDER` payload is tab ID (16),
+(u32), exactly that many path bytes, and an optional backwards-compatible password
+suffix: password length (u16, max 512 bytes) followed by UTF-8 password bytes.
+Password failures return `ERROR` with stable code `9` (`PASSWORD_REQUIRED`) or
+`10` (`PASSWORD_INCORRECT`). `RENDER` payload is tab ID (16),
 generation (u64), page index (u32), zoom as IEEE-754 binary64, width/height
 (u32 each), priority (u8), and three reserved zero bytes. `CLOSE` payload is
 tab ID (16) and generation (u64); `SHUTDOWN` has an empty payload. All
@@ -67,6 +72,28 @@ exactly 44 bytes; CLOSE echoes its 24-byte tab ID and generation payload;
 SHUTDOWN returns an empty payload. `ERROR` contains a stable u16 code, UTF-8
 diagnostic length as u16, then diagnostic bytes capped at 4 KiB. ERROR request
 IDs correlate with the command that failed.
+
+`GET_TEXT_LAYER` carries tab ID (16), generation (u64), and page index (u32).
+`TEXT_LAYER` returns tab ID (16), generation (u64), page index (u32), span
+count (u32), and `count` word-coalesced spans `(x: f32, y: f32, w: f32, h: f32,
+len: u16, utf8 bytes)` in top-left PDF points within the 60 KiB text cap.
+
+`GET_SEARCH_RECTS` carries tab ID (16), generation (u64), page index (u32),
+flags (u8), query length (u16), and UTF-8 query bytes. `SEARCH_RECTS` returns
+tab ID (16), generation (u64), page index (u32), rect count (u32, max 1,000),
+and `count` records `(match_index: u16, x: f32, y: f32, w: f32, h: f32)` in
+top-left PDF points for on-page highlight overlays.
+
+`GET_OUTLINE` carries tab ID (16) and generation (u64). `OUTLINE` returns tab
+ID (16), generation (u64), item count (u32, max 1,000, max depth 12, cycle-safe
+DFS), and `count` entries `(depth: u8, page_index: i32 (-1 if none), title_len:
+u16, utf8 title)`.
+
+`GET_PAGE_LINKS` carries tab ID (16), generation (u64), and page index (u32).
+`PAGE_LINKS` returns tab ID (16), generation (u64), page index (u32), link
+count (u32, max 500), and `count` entries `(kind: u8, x: f32, y: f32, w: f32,
+h: f32, target)` where `kind=1` has `target_page: u32` and `kind=2` has
+`uri_len: u16 + utf8 uri`.
 
 `SEARCH` carries tab ID (16 bytes), generation (u64), flags (u8), query length
 (u16), and exactly that many UTF-8 query bytes. Flag bit 0 requests a
@@ -210,7 +237,8 @@ wrong-version, and oversized responses.
 ## Image lifetime
 
 Render a full page only, with width and height each at most 8,192 px, at most
-8,388,608 total pixels, and at most 32 MiB RGBA. Encode through a bounded
+8,388,608 total pixels, and at most 32 MiB RGBA. Encode with `CompressionType::Fast`
+and `FilterType::Sub` PNG settings through a bounded
 writer with a hard 32 MiB output cap. If the cap is exceeded, abort encoding,
 discard partial output, and return `IMAGE_TOO_LARGE`; do not retry at a larger
 size or stream an unbounded response. Keep at most one result awaiting the

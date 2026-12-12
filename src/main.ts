@@ -81,7 +81,7 @@ function installWindowChrome(): void {
   titlebar.addEventListener("dblclick", (event: MouseEvent) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
-    if (target.closest("button, input, select, textarea, a, [role='button'], .menu-wrap, .toolbar")) return;
+    if (target.closest("button, input, select, textarea, a, [role='button'], .menu-wrap, .tool-group")) return;
     if (target !== titlebar && !target.closest("[data-tauri-drag-region]")) return;
     void appWindow.toggleMaximize()
       .then(syncMaximizeState)

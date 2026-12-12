@@ -1,15 +1,20 @@
 //! Minimal PDFium diagnostic path. All PDFium work stays on this process's
 //! main OS thread; this is not the production IPC loop.
 
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::ImageEncoder;
 use pdfium_protocol::{
     encode, parse_header, read_u16, read_u32, read_u64, validate_bitmap, Frame, Kind,
-    MAX_CONTROL_PAYLOAD, MAX_IMAGE_BYTES, MAX_SEARCH_EXCERPT_BYTES, MAX_SEARCH_QUERY_BYTES,
-    MAX_SEARCH_RESULTS, MAX_TEXT_LAYER_BYTES, OPEN_ACK_LEN,
+    ERROR_CODE_PASSWORD_INCORRECT, ERROR_CODE_PASSWORD_REQUIRED, MAX_CONTROL_PAYLOAD,
+    MAX_IMAGE_BYTES, MAX_OUTLINE_DEPTH, MAX_OUTLINE_ITEMS, MAX_PAGE_LINKS, MAX_PASSWORD_BYTES,
+    MAX_SEARCH_EXCERPT_BYTES, MAX_SEARCH_PAGE_RECTS, MAX_SEARCH_QUERY_BYTES, MAX_SEARCH_RESULTS,
+    MAX_TEXT_LAYER_BYTES, OPEN_ACK_LEN,
 };
 use pdfium_render::prelude::{
-    PdfDocument, PdfRenderConfig, PdfSearchDirection, PdfSearchOptions, Pdfium,
+    PdfAction, PdfBookmark, PdfDocument, PdfRenderConfig, PdfSearchDirection, PdfSearchOptions,
+    Pdfium, PdfiumError, PdfiumInternalError,
 };
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -134,6 +139,9 @@ impl WorkerSession {
             Kind::Print => self.print(payload),
             Kind::Close => self.close(payload),
             Kind::GetTextLayer => self.get_text_layer(payload),
+            Kind::GetSearchRects => self.get_search_rects(payload),
+            Kind::GetOutline => self.get_outline(payload),
+            Kind::GetPageLinks => self.get_page_links(payload),
             _ => Err((2, format!("message kind {kind:?} is not a worker request"))),
         }
     }
@@ -150,26 +158,70 @@ impl WorkerSession {
             .map_err(|_| (4, "invalid tab identifier".into()))?;
         let generation = read_u64(payload, 16).map_err(protocol_err)?;
         let path_len = read_u32(payload, 24).map_err(protocol_err)? as usize;
-        let expected = 28usize
+        let path_end = 28usize
             .checked_add(path_len)
             .ok_or_else(|| (4, "OPEN path length overflow".into()))?;
         if generation == 0
             || path_len == 0
             || path_len > MAX_CONTROL_PAYLOAD - 28
-            || expected != payload.len()
+            || path_end > payload.len()
         {
             return Err((4, "invalid OPEN identifier or path length".into()));
         }
-        let path = std::str::from_utf8(&payload[28..])
+        let path = std::str::from_utf8(&payload[28..path_end])
             .map_err(|_| (4, "OPEN path is not UTF-8".into()))?;
+        let password = if path_end == payload.len() {
+            None
+        } else {
+            let pw_len = read_u16(payload, path_end).map_err(protocol_err)? as usize;
+            let pw_start = path_end + 2;
+            let pw_end = pw_start
+                .checked_add(pw_len)
+                .ok_or_else(|| (4, "OPEN password length overflow".into()))?;
+            if pw_len > MAX_PASSWORD_BYTES || pw_end != payload.len() {
+                return Err((4, "invalid OPEN password length".into()));
+            }
+            let pw = std::str::from_utf8(&payload[pw_start..pw_end])
+                .map_err(|_| (4, "OPEN password is not UTF-8".into()))?;
+            Some(pw)
+        };
         let path = PathBuf::from(path);
         if !path.is_absolute() {
             return Err((4, "document path must be absolute".into()));
         }
         let document = self
             .pdfium
-            .load_pdf_from_file(&path, None)
-            .map_err(|e| (5, format!("could not open PDF {}: {e}", path.display())))?;
+            .load_pdf_from_file(&path, password)
+            .map_err(|e| match e {
+                PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
+                    if password.is_some() {
+                        (
+                            ERROR_CODE_PASSWORD_INCORRECT,
+                            "PASSWORD_INCORRECT: The password you entered is incorrect.".into(),
+                        )
+                    } else {
+                        (
+                            ERROR_CODE_PASSWORD_REQUIRED,
+                            "PASSWORD_REQUIRED: This PDF is password-protected.".into(),
+                        )
+                    }
+                }
+                PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::FormatError) => (
+                    5,
+                    format!(
+                        "Could not open {}: the file is not a valid PDF or is corrupted (FormatError).",
+                        path.display()
+                    ),
+                ),
+                PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::SecurityError) => (
+                    5,
+                    format!(
+                        "Could not open {}: this PDF uses an unsupported security or encryption scheme.",
+                        path.display()
+                    ),
+                ),
+                other => (5, format!("could not open PDF {}: {other}", path.display())),
+            })?;
         let page_count = u32::try_from(document.pages().len())
             .map_err(|_| (5, "page count exceeds protocol range".into()))?;
         if page_count == 0 {
@@ -254,7 +306,7 @@ impl WorkerSession {
         validate_bitmap(actual_width, actual_height).map_err(protocol_err)?;
         let rgba = page.as_rgba_bytes();
         let mut png = BoundedVec::new(MAX_IMAGE_BYTES);
-        image::codecs::png::PngEncoder::new(&mut png)
+        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub)
             .write_image(
                 &rgba,
                 actual_width,
@@ -517,7 +569,7 @@ impl WorkerSession {
         //   text:     [u8]    (text_len bytes)
         // Response prefix: u32 BE span count.
         let chars = text_page.chars();
-        let mut spans: Vec<(f32, f32, f32, f32, String)> = Vec::new();
+        let mut raw_spans: Vec<(f32, f32, f32, f32, String)> = Vec::new();
         for ch in chars.iter() {
             let unicode = match ch.unicode_char() {
                 Some(c) if c != '\0' && c != '\r' && c != '\n' => c,
@@ -529,16 +581,20 @@ impl WorkerSession {
                 let y = page_height - pdf_top;
                 let w = (bounds.right().value - bounds.left().value).max(0.5);
                 let h = (pdf_top - bounds.bottom().value).max(0.5);
-                spans.push((x, y, w, h, unicode.to_string()));
+                raw_spans.push((x, y, w, h, unicode.to_string()));
             }
         }
+        let spans = coalesce_text_spans(raw_spans);
 
         // Encode to binary, truncating at the byte limit.
-        let mut response = Vec::with_capacity(4 + spans.len() * 20);
+        let mut response = Vec::with_capacity(4 + spans.len() * 24);
         response.extend_from_slice(&(spans.len() as u32).to_be_bytes());
         let mut written_spans: u32 = 0;
         for (x, y, w, h, text) in &spans {
             let text_bytes = text.as_bytes();
+            if text_bytes.len() > u16::MAX as usize {
+                continue;
+            }
             let entry_len = 4 + 4 + 4 + 4 + 2 + text_bytes.len();
             if response.len() + entry_len > MAX_TEXT_LAYER_BYTES {
                 break;
@@ -555,6 +611,337 @@ impl WorkerSession {
         response[0..4].copy_from_slice(&written_spans.to_be_bytes());
         Ok((Kind::TextLayer, response))
     }
+
+    fn get_search_rects(&mut self, payload: &[u8]) -> Result<(Kind, Vec<u8>), (u16, String)> {
+        const FIXED_LEN: usize = 31; // tab_id(16) + gen(8) + page_index(4) + flags(1) + query_len(2)
+        if payload.len() < FIXED_LEN {
+            return Err((4, "GET_SEARCH_RECTS payload is truncated".into()));
+        }
+        let tab_id: [u8; 16] = payload[..16]
+            .try_into()
+            .map_err(|_| (4, "invalid tab identifier".into()))?;
+        let generation = read_u64(payload, 16).map_err(protocol_err)?;
+        let page_index = read_u32(payload, 24).map_err(protocol_err)?;
+        let flags = payload[28];
+        let query_len = read_u16(payload, 29).map_err(protocol_err)? as usize;
+        let expected_len = FIXED_LEN
+            .checked_add(query_len)
+            .ok_or_else(|| (4, "GET_SEARCH_RECTS query length overflow".into()))?;
+        if self.identity != Some((tab_id, generation)) {
+            return Err((
+                6,
+                "GET_SEARCH_RECTS does not match the active document".into(),
+            ));
+        }
+        if flags & !0b11 != 0
+            || query_len == 0
+            || query_len > MAX_SEARCH_QUERY_BYTES
+            || expected_len != payload.len()
+        {
+            return Err((4, "invalid GET_SEARCH_RECTS flags or query length".into()));
+        }
+        let query = std::str::from_utf8(&payload[FIXED_LEN..])
+            .map_err(|_| (4, "GET_SEARCH_RECTS query is not UTF-8".into()))?;
+        if query.trim().is_empty() {
+            return Err((4, "GET_SEARCH_RECTS query is empty".into()));
+        }
+        let document = self
+            .document
+            .as_ref()
+            .ok_or_else(|| (6, "no document is open".into()))?;
+        if page_index >= document.pages().len() as u32 || page_index > i32::MAX as u32 {
+            return Err((4, "page index is out of range".into()));
+        }
+        let page = document
+            .pages()
+            .get(page_index as i32)
+            .map_err(|e| (7, format!("could not open page {page_index}: {e}")))?;
+        let page_height = page.height().value;
+        let text = page
+            .text()
+            .map_err(|e| (7, format!("could not read page text: {e}")))?;
+        let options = PdfSearchOptions::new()
+            .match_case(flags & 0b01 != 0)
+            .match_whole_word(flags & 0b10 != 0);
+        let search = text
+            .search(query, &options)
+            .map_err(|e| (7, format!("could not search page text: {e}")))?;
+
+        let mut response = Vec::with_capacity(64);
+        response.extend_from_slice(&0u32.to_be_bytes());
+        let mut rect_count: u32 = 0;
+        'matches: for (match_idx, result) in search
+            .iter(PdfSearchDirection::SearchForward)
+            .take(MAX_SEARCH_RESULTS)
+            .enumerate()
+        {
+            let Ok(match_u16) = u16::try_from(match_idx) else {
+                break;
+            };
+            for segment in result.iter() {
+                if rect_count as usize >= MAX_SEARCH_PAGE_RECTS
+                    || response.len() + 18 > MAX_CONTROL_PAYLOAD
+                {
+                    break 'matches;
+                }
+                let bounds = segment.bounds();
+                let x = bounds.left().value;
+                let pdf_top = bounds.top().value;
+                let y = page_height - pdf_top;
+                let w = (bounds.right().value - bounds.left().value).max(0.5);
+                let h = (pdf_top - bounds.bottom().value).max(0.5);
+                if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() {
+                    response.extend_from_slice(&match_u16.to_be_bytes());
+                    response.extend_from_slice(&x.to_be_bytes());
+                    response.extend_from_slice(&y.to_be_bytes());
+                    response.extend_from_slice(&w.to_be_bytes());
+                    response.extend_from_slice(&h.to_be_bytes());
+                    rect_count += 1;
+                }
+            }
+        }
+        response[0..4].copy_from_slice(&rect_count.to_be_bytes());
+        Ok((Kind::SearchRects, response))
+    }
+
+    fn get_outline(&mut self, payload: &[u8]) -> Result<(Kind, Vec<u8>), (u16, String)> {
+        if payload.len() != 24 {
+            return Err((4, "GET_OUTLINE payload must be 24 bytes".into()));
+        }
+        let tab_id: [u8; 16] = payload[..16]
+            .try_into()
+            .map_err(|_| (4, "invalid tab identifier".into()))?;
+        let generation = read_u64(payload, 16).map_err(protocol_err)?;
+        if self.identity != Some((tab_id, generation)) {
+            return Err((6, "GET_OUTLINE does not match the active document".into()));
+        }
+        let document = self
+            .document
+            .as_ref()
+            .ok_or_else(|| (6, "no document is open".into()))?;
+
+        let mut items: Vec<(u8, i32, String)> = Vec::new();
+        let mut visited: HashSet<PdfBookmark<'_>> = HashSet::new();
+        if let Some(root) = document.bookmarks().root() {
+            collect_outline_items(root, 0, &mut visited, &mut items);
+        }
+
+        let mut response = Vec::with_capacity(4 + items.len() * 24);
+        response.extend_from_slice(&0u32.to_be_bytes());
+        let mut written: u32 = 0;
+        for (depth, page_index, title) in &items {
+            let title_bytes = bounded_utf8(title, 256);
+            let entry_len = 1 + 4 + 2 + title_bytes.len();
+            if response.len() + entry_len > MAX_CONTROL_PAYLOAD {
+                break;
+            }
+            response.push(*depth);
+            response.extend_from_slice(&page_index.to_be_bytes());
+            response.extend_from_slice(&(title_bytes.len() as u16).to_be_bytes());
+            response.extend_from_slice(title_bytes);
+            written += 1;
+        }
+        response[0..4].copy_from_slice(&written.to_be_bytes());
+        Ok((Kind::Outline, response))
+    }
+
+    fn get_page_links(&mut self, payload: &[u8]) -> Result<(Kind, Vec<u8>), (u16, String)> {
+        if payload.len() != 28 {
+            return Err((4, "GET_PAGE_LINKS payload must be 28 bytes".into()));
+        }
+        let tab_id: [u8; 16] = payload[..16]
+            .try_into()
+            .map_err(|_| (4, "invalid tab identifier".into()))?;
+        let generation = read_u64(payload, 16).map_err(protocol_err)?;
+        let page_index = read_u32(payload, 24).map_err(protocol_err)?;
+        if self.identity != Some((tab_id, generation)) {
+            return Err((
+                6,
+                "GET_PAGE_LINKS does not match the active document".into(),
+            ));
+        }
+        let document = self
+            .document
+            .as_ref()
+            .ok_or_else(|| (6, "no document is open".into()))?;
+        let page_count = document.pages().len() as u32;
+        if page_index >= page_count || page_index > i32::MAX as u32 {
+            return Err((4, "page index is out of range".into()));
+        }
+        let page = document
+            .pages()
+            .get(page_index as i32)
+            .map_err(|e| (7, format!("could not open page {page_index}: {e}")))?;
+        let page_height = page.height().value;
+
+        let mut response = Vec::with_capacity(64);
+        response.extend_from_slice(&0u32.to_be_bytes());
+        let mut written: u32 = 0;
+
+        for link in page.links().iter().take(MAX_PAGE_LINKS) {
+            let Ok(rect) = link.rect() else {
+                continue;
+            };
+            let x = rect.left().value;
+            let pdf_top = rect.top().value;
+            let y = page_height - pdf_top;
+            let w = rect.right().value - rect.left().value;
+            let h = pdf_top - rect.bottom().value;
+            if !x.is_finite()
+                || !y.is_finite()
+                || !w.is_finite()
+                || !h.is_finite()
+                || w <= 0.0
+                || h <= 0.0
+            {
+                continue;
+            }
+
+            let target_page = link
+                .destination()
+                .and_then(|d| d.page_index().ok())
+                .or_else(|| {
+                    link.action().and_then(|a| {
+                        a.as_local_destination_action()?
+                            .destination()
+                            .ok()?
+                            .page_index()
+                            .ok()
+                    })
+                });
+
+            if let Some(dest_page) = target_page {
+                let dest_u32 = dest_page as u32;
+                if dest_u32 >= page_count {
+                    continue;
+                }
+                if response.len() + 21 > MAX_CONTROL_PAYLOAD {
+                    break;
+                }
+                response.push(1); // kind 1 = internal page jump
+                response.extend_from_slice(&x.to_be_bytes());
+                response.extend_from_slice(&y.to_be_bytes());
+                response.extend_from_slice(&w.to_be_bytes());
+                response.extend_from_slice(&h.to_be_bytes());
+                response.extend_from_slice(&dest_u32.to_be_bytes());
+                written += 1;
+                continue;
+            }
+
+            if let Some(PdfAction::Uri(uri_action)) = link.action() {
+                if let Ok(uri) = uri_action.uri() {
+                    let uri = uri.trim();
+                    if uri.is_empty() || uri.len() > 2048 {
+                        continue;
+                    }
+                    let uri_bytes = uri.as_bytes();
+                    if response.len() + 19 + uri_bytes.len() > MAX_CONTROL_PAYLOAD {
+                        break;
+                    }
+                    response.push(2); // kind 2 = external URI
+                    response.extend_from_slice(&x.to_be_bytes());
+                    response.extend_from_slice(&y.to_be_bytes());
+                    response.extend_from_slice(&w.to_be_bytes());
+                    response.extend_from_slice(&h.to_be_bytes());
+                    response.extend_from_slice(&(uri_bytes.len() as u16).to_be_bytes());
+                    response.extend_from_slice(uri_bytes);
+                    written += 1;
+                }
+            }
+        }
+        response[0..4].copy_from_slice(&written.to_be_bytes());
+        Ok((Kind::PageLinks, response))
+    }
+}
+
+fn coalesce_text_spans(
+    raw_spans: Vec<(f32, f32, f32, f32, String)>,
+) -> Vec<(f32, f32, f32, f32, String)> {
+    if raw_spans.len() <= 1 {
+        return raw_spans;
+    }
+    let mut result: Vec<(f32, f32, f32, f32, String)> = Vec::with_capacity(raw_spans.len() / 4);
+    let mut iter = raw_spans.into_iter();
+    let mut current = iter.next().unwrap();
+    for next in iter {
+        let vertical_diff = (next.1 - current.1).abs();
+        let min_h = current.3.min(next.3);
+        let same_line = vertical_diff <= min_h * 0.35;
+        let gap = next.0 - (current.0 + current.2);
+        let is_current_space = current.4 == " " || current.4.ends_with(' ');
+        let is_next_space = next.4 == " " || next.4.starts_with(' ');
+        let max_word_gap = (current.3 * 0.22).max(2.0);
+        let is_normal_word_gap = gap >= -1.5 && gap <= max_word_gap;
+
+        if same_line
+            && !is_current_space
+            && !is_next_space
+            && is_normal_word_gap
+            && current.4.len() + next.4.len() < 1024
+        {
+            current.4.push_str(&next.4);
+            current.2 = ((next.0 + next.2) - current.0).max(current.2);
+            current.3 = current.3.max(next.3);
+        } else {
+            if same_line && gap > max_word_gap && !is_current_space && !is_next_space {
+                current.4.push(' ');
+                current.2 = current.2.max(next.0 - current.0);
+            }
+            result.push(current);
+            current = next;
+        }
+    }
+    result.push(current);
+    result
+}
+
+fn collect_outline_items<'a>(
+    first: PdfBookmark<'a>,
+    depth: u8,
+    visited: &mut HashSet<PdfBookmark<'a>>,
+    out: &mut Vec<(u8, i32, String)>,
+) {
+    let mut current = Some(first);
+    while let Some(bookmark) = current {
+        if out.len() >= MAX_OUTLINE_ITEMS || !visited.insert(bookmark.clone()) {
+            break;
+        }
+        let title = bookmark.title().unwrap_or_default().trim().to_string();
+        let page_index = bookmark
+            .destination()
+            .and_then(|d| d.page_index().ok())
+            .or_else(|| {
+                bookmark.action().and_then(|a| {
+                    a.as_local_destination_action()?
+                        .destination()
+                        .ok()?
+                        .page_index()
+                        .ok()
+                })
+            })
+            .map(|idx| idx as i32)
+            .unwrap_or(-1);
+        if !title.is_empty() {
+            out.push((depth, page_index, title));
+        }
+        if depth < MAX_OUTLINE_DEPTH {
+            if let Some(child) = bookmark.first_child() {
+                collect_outline_items(child, depth + 1, visited, out);
+            }
+        }
+        current = bookmark.next_sibling();
+    }
+}
+
+fn bounded_utf8(text: &str, max_bytes: usize) -> &[u8] {
+    if text.len() <= max_bytes {
+        return text.as_bytes();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text.as_bytes()[..end]
 }
 
 fn bounded_match_text(text: String) -> Vec<u8> {
@@ -901,8 +1288,8 @@ impl Write for BoundedVec {
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_render_dimensions, bounded_target_dimensions, validate_bitmap_size, BoundedVec,
-        MAX_BITMAP_PIXELS,
+        bounded_render_dimensions, bounded_target_dimensions, bounded_utf8, coalesce_text_spans,
+        validate_bitmap_size, BoundedVec, MAX_BITMAP_PIXELS,
     };
     use std::io::Write;
 
@@ -954,5 +1341,36 @@ mod tests {
         assert_eq!(output.write(b"1234").unwrap(), 4);
         assert!(output.write(b"5").is_err());
         assert_eq!(output.bytes, b"1234");
+    }
+
+    #[test]
+    fn coalesce_text_spans_merges_word_chars_and_inserts_space() {
+        let raw = vec![
+            (10.0, 20.0, 8.0, 14.0, "R".to_string()),
+            (18.0, 20.0, 7.0, 14.0, "u".to_string()),
+            (25.0, 20.0, 7.0, 14.0, "s".to_string()),
+            (32.0, 20.0, 6.0, 14.0, "t".to_string()),
+            (48.0, 20.0, 8.0, 14.0, "P".to_string()),
+            (56.0, 20.0, 8.0, 14.0, "D".to_string()),
+            (64.0, 20.0, 7.0, 14.0, "F".to_string()),
+        ];
+        let coalesced = coalesce_text_spans(raw);
+        assert_eq!(coalesced.len(), 2);
+        assert_eq!(coalesced[0].4, "Rust ");
+        assert!((coalesced[0].0 - 10.0).abs() < 0.01);
+        assert!((coalesced[0].2 - 38.0).abs() < 0.01);
+        assert_eq!(coalesced[1].4, "PDF");
+        assert!((coalesced[1].0 - 48.0).abs() < 0.01);
+        assert!((coalesced[1].2 - 23.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn bounded_utf8_respects_multibyte_char_boundaries() {
+        let text = "a€b"; // 1 + 3 + 1 = 5 bytes
+        assert_eq!(bounded_utf8(text, 5), "a€b".as_bytes());
+        assert_eq!(bounded_utf8(text, 4), "a€".as_bytes());
+        assert_eq!(bounded_utf8(text, 3), b"a");
+        assert_eq!(bounded_utf8(text, 1), b"a");
+        assert_eq!(bounded_utf8(text, 0), b"");
     }
 }

@@ -1813,6 +1813,7 @@ version = "0.2.1"
 dependencies = [
  "pdfium-protocol",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

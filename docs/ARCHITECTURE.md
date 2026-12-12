@@ -406,3 +406,14 @@ selection, printer selection, paper settings, printer output, and shutdown
 during printing still require manual Windows desktop verification. No print
 reliability, performance, or memory improvement is claimed before those
 checks.
+
+## Phase 2 modular frontend, overlays & native WinHTTP updater
+
+The TypeScript frontend is organized into focused modules under `src/`:
+- `src/types.ts` — shared protocol, tab, overlay, and updater interfaces.
+- `src/protocol.ts` — bounded binary frame parsers (`parseRenderResponse`, `parseTextLayerBuffer`, `parseSearchRectsBuffer`, `parseOutlineBuffer`, `parsePageLinksBuffer`) and search result validation.
+- `src/text-selection.ts` — span coalescing and per-line selection rectangle merging.
+- `src/storage.ts` — `localStorage` preference readers and path/zoom/rotation helpers.
+- `src/reader.ts` — `PdfReaderUi` controller coordinating tabs, collapsible navigation sidebar (lazy bounded thumbnail strip capped at 24 URLs, outline/TOC, bookmarks), floating Find bar with on-page highlight boxes, clickable PDF links, Reading Page Filters, password unlock prompts, and update dialogs.
+
+In `src-tauri/src/updater.rs`, the Rust host implements a zero-extra-HTTP-crate GitHub Releases update checker using native Windows WinHTTP (`windows-sys` `Win32_Networking_WinHttp`). It enforces HTTPS-only redirects (`WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`), restricts requests to a GitHub host allowlist (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), caps downloads at 64 MiB, verifies the MSI compound-file magic header (`D0 CF 11 E0 A1 B1 1A E1`), and launches the matching `x64`/`x86` MSI via `ShellExecuteW`. The same module exposes `open_external_url` to launch validated `http://`, `https://`, and `mailto:` links from PDF annotations and the About dialog.

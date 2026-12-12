@@ -65,6 +65,52 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  windows-x86:
+    name: Windows x86 (32-bit) checks and MSI candidate
+    runs-on: windows-latest
+    env:
+      MSI_BUNDLE_DIR: target/i686-pc-windows-msvc/release/bundle/msi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Stage x86 worker sidecar and PDFium DLL for Rust checks
+        run: |
+          pnpm worker:build:x86
+          pnpm worker:stage:x86
+      - name: Rust x86 checks
+        run: |
+          cargo check --workspace --all-targets --target i686-pc-windows-msvc
+          cargo test --workspace --target i686-pc-windows-msvc
+      - name: Build x86 MSI candidate
+        run: pnpm release:msi:x86
+      - name: Record x86 MSI SHA-256
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem "$env:MSI_BUNDLE_DIR/*.msi" | Select-Object -First 1
+          if (-not $msi) { throw 'The x86 MSI build produced no installer.' }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi.FullName).Hash.ToLowerInvariant()
+          "$hash  $($msi.Name)" | Set-Content -LiteralPath "$($msi.FullName).sha256"
+          "MSI (x86): $($msi.Name)" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+          "SHA-256: $hash" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+      - name: Upload unsigned x86 MSI candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: lithexpdf-windows-x86-msi
+          path: |
+            ${{ env.MSI_BUNDLE_DIR }}/*.msi
+            ${{ env.MSI_BUNDLE_DIR }}/*.msi.sha256
+          if-no-files-found: error
+          retention-days: 14
+
 # This workflow intentionally does not sign, publish, or release artifacts.
-# Add the i686 job only after a verified 32-bit PDFium DLL, its notices, target
-# configuration, and a suitable Windows test environment are available.

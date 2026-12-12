@@ -10,23 +10,25 @@
 
 ## Features
 
-**Reading**
-- Multi-tab — open up to 100 PDF documents at once; switch instantly between them
-- Continuous scroll with smooth vertical page flow
-- Zoom per tab (Ctrl+scroll or buttons), rotation (90° steps), fit-to-width
+**Reading & Navigation**
+- Multi-tab — open up to 100 PDF documents at once with overflow scroll buttons and a searchable All-Tabs switcher
+- Continuous scroll with smooth vertical page flow and debounced zoom (`Ctrl+Scroll`, `Ctrl++`/`-`, `Ctrl+0`)
+- Collapsible navigation sidebar (`Ctrl+B`) with lazy-rendered page thumbnails, PDF Table of Contents (outline), and bookmarks
+- Clickable PDF hyperlinks — jump to internal page destinations or open validated `http(s)`/`mailto` links in your default browser
+- Encrypted PDF support — secure password unlock prompt with retry handling
 - Page navigation — arrows, keyboard shortcuts, or type a page number directly
 
-**Text**
-- Select text with click-drag; copy with Ctrl+C
-- Full-document search (Ctrl+F) with case-sensitive and whole-word options, up to 250 highlighted matches
+**Text & Search**
+- Select text with click-drag (smooth per-line bordered highlight); copy with `Ctrl+C`
+- Floating Find bar (`Ctrl+F`) with on-page match highlighting, active-match orange focus, Next/Prev (`Enter`/`Shift+Enter`/`F3`), case-sensitive & whole-word options, and expandable match list
 
 **Tabs & Session**
 - Drag tabs to reorder
-- Right-click any tab: Close, Close Others, Close to Right, Close All, Pin, Duplicate, Show in Explorer, Copy path
-- Session restore — all tabs and scroll positions reopen at startup; disable in Options
+- Right-click any tab: Close, Close Others, Close to Left, Close to Right, Close All, Restore Closed Tab, Show in Explorer, Copy path
+- Session restore — open tabs, scroll positions, zoom, and rotation reopen at startup; configurable in Preferences (`Ctrl+,`)
 
 **Bookmarks**
-- Per-document bookmarks, persisted between sessions
+- Per-document bookmarks, persisted between sessions and accessible from the sidebar
 
 **Export**
 - Export the current page as PNG or JPEG using the application menu and native Save As dialog. Exports use a bounded render at approximately 144 DPI in original page orientation, independent of view zoom.
@@ -34,9 +36,10 @@
 **Print**
 - LitheXPDF page selector (current page, all pages, or a custom range), then the native Windows printer dialog
 
-**Appearance**
-- Dark and light themes, auto-detects the system preference or switch manually
-- File associations — set LitheXPDF as your system default PDF handler from Options
+**Appearance, Updates & Windows Integration**
+- Dark and light UI themes plus non-destructive Reading Page Filters (`Normal`, `Dark page`, `Warm sepia`)
+- Built-in GitHub Releases update checker (automatic at startup or manual from Menu / About / Preferences) that downloads and launches the matching `x64` or `x86` MSI
+- File associations — set LitheXPDF as your system default PDF handler from Preferences → Windows
 
 ---
 
@@ -145,8 +148,13 @@ pnpm release:msi:x86
 | Previous tab | Ctrl+Shift+Tab |
 | Zoom in | Ctrl++ |
 | Zoom out | Ctrl+− |
+| Reset zoom (100%) | Ctrl+0 |
+| Toggle sidebar | Ctrl+B |
 | Find in document | Ctrl+F |
+| Next / previous match | Enter / Shift+Enter (or F3 / Shift+F3) |
 | Print | Ctrl+P |
+| Preferences | Ctrl+, |
+| Keyboard shortcuts | F1 or ? |
 | Previous page | ← |
 | Next page | → |
 | First page | Home |

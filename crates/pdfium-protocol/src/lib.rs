@@ -15,6 +15,13 @@ pub const MAX_SEARCH_RESULTS: usize = 250;
 pub const MAX_SEARCH_EXCERPT_BYTES: usize = 128;
 pub const OPEN_ACK_LEN: usize = 44;
 pub const PAGE_METADATA_LEN: usize = 42;
+pub const MAX_PASSWORD_BYTES: usize = 512;
+pub const MAX_OUTLINE_ITEMS: usize = 1_000;
+pub const MAX_OUTLINE_DEPTH: u8 = 12;
+pub const MAX_PAGE_LINKS: usize = 500;
+pub const MAX_SEARCH_PAGE_RECTS: usize = 1_000;
+pub const ERROR_CODE_PASSWORD_REQUIRED: u16 = 9;
+pub const ERROR_CODE_PASSWORD_INCORRECT: u16 = 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u16)]
@@ -26,12 +33,18 @@ pub enum Kind {
     Search = 0x0005,
     Print = 0x0006,
     GetTextLayer = 0x0007,
+    GetSearchRects = 0x0008,
+    GetOutline = 0x0009,
+    GetPageLinks = 0x000a,
     Ready = 0x8001,
     Ack = 0x8002,
     Page = 0x8003,
     SearchResults = 0x8004,
     PrintResult = 0x8005,
     TextLayer = 0x8006,
+    SearchRects = 0x8007,
+    Outline = 0x8008,
+    PageLinks = 0x8009,
     Error = 0x80ff,
 }
 
@@ -48,12 +61,18 @@ impl TryFrom<u16> for Kind {
             0x0005 => Ok(Self::Search),
             0x0006 => Ok(Self::Print),
             0x0007 => Ok(Self::GetTextLayer),
+            0x0008 => Ok(Self::GetSearchRects),
+            0x0009 => Ok(Self::GetOutline),
+            0x000a => Ok(Self::GetPageLinks),
             0x8001 => Ok(Self::Ready),
             0x8002 => Ok(Self::Ack),
             0x8003 => Ok(Self::Page),
             0x8004 => Ok(Self::SearchResults),
             0x8005 => Ok(Self::PrintResult),
             0x8006 => Ok(Self::TextLayer),
+            0x8007 => Ok(Self::SearchRects),
+            0x8008 => Ok(Self::Outline),
+            0x8009 => Ok(Self::PageLinks),
             0x80ff => Ok(Self::Error),
             _ => Err(ProtocolError::UnknownKind(value)),
         }
@@ -381,10 +400,10 @@ mod tests {
             (
                 {
                     let mut b = encode(&frame(Kind::Ready, 0, &[])).unwrap();
-                    b[7] = 8;
+                    b[7] = 0x40;
                     b
                 },
-                ProtocolError::UnknownKind(0x8008),
+                ProtocolError::UnknownKind(0x8040),
             ),
             (
                 {

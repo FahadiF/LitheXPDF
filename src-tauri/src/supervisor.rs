@@ -1,7 +1,8 @@
 use pdfium_protocol::{
-    encode, read_u16, read_u32, read_u64, validate_bitmap, Decoder, Frame, Kind, MAX_IMAGE_BYTES,
-    MAX_RESULT_METADATA, MAX_SEARCH_EXCERPT_BYTES, MAX_SEARCH_QUERY_BYTES, MAX_SEARCH_RESULTS,
-    MAX_TEXT_LAYER_BYTES, OPEN_ACK_LEN,
+    encode, read_u16, read_u32, read_u64, validate_bitmap, Decoder, Frame, Kind,
+    MAX_CONTROL_PAYLOAD, MAX_IMAGE_BYTES, MAX_PASSWORD_BYTES, MAX_RESULT_METADATA,
+    MAX_SEARCH_EXCERPT_BYTES, MAX_SEARCH_QUERY_BYTES, MAX_SEARCH_RESULTS, MAX_TEXT_LAYER_BYTES,
+    OPEN_ACK_LEN,
 };
 use serde::Serialize;
 use std::{
@@ -151,10 +152,20 @@ impl AppState {
         !self.0.exit_started.swap(true, Ordering::SeqCst)
     }
 
-    pub async fn open_pdf(&self, id: String, path: String) -> Result<OpenDocumentResult, String> {
+    pub async fn open_pdf(
+        &self,
+        id: String,
+        path: String,
+        password: Option<String>,
+    ) -> Result<OpenDocumentResult, String> {
         let document_path = PathBuf::from(&path);
         validate_local_pdf(&document_path)?;
         let tab = parse_document_id(&id)?;
+        if let Some(ref pw) = password {
+            if pw.len() > MAX_PASSWORD_BYTES {
+                return Err("PDF password exceeds maximum allowed length".into());
+            }
+        }
         self.cancel_all_renders().await;
         let _operation = self.0.operation.lock().await;
         let generation = self
@@ -194,14 +205,19 @@ impl AppState {
             .to_str()
             .ok_or("PDF path is not representable as UTF-8")?
             .as_bytes();
-        if path_bytes.len() > 65_536 - 28 {
+        let pw_extra = password.as_ref().map_or(0, |pw| 2 + pw.len());
+        if path_bytes.len().saturating_add(pw_extra) > MAX_CONTROL_PAYLOAD - 28 {
             return Err("PDF path exceeds the worker protocol limit".into());
         }
-        let mut payload = Vec::with_capacity(28 + path_bytes.len());
+        let mut payload = Vec::with_capacity(28 + path_bytes.len() + pw_extra);
         payload.extend_from_slice(&tab);
         payload.extend_from_slice(&generation.to_be_bytes());
         payload.extend_from_slice(&(path_bytes.len() as u32).to_be_bytes());
         payload.extend_from_slice(path_bytes);
+        if let Some(pw) = password {
+            payload.extend_from_slice(&(pw.len() as u16).to_be_bytes());
+            payload.extend_from_slice(pw.as_bytes());
+        }
         let reply = conn
             .request(self.request(Kind::Open, payload)?, Duration::from_secs(30))
             .await?;
@@ -589,6 +605,138 @@ impl AppState {
         {
             conn.fail("malformed TEXT_LAYER response".into()).await;
             return Err("Worker returned an invalid text layer response".into());
+        }
+        Ok(reply.payload)
+    }
+
+    pub async fn get_search_rects(
+        &self,
+        id: String,
+        generation: u64,
+        page_index: u32,
+        query: String,
+        match_case: bool,
+        whole_word: bool,
+    ) -> Result<Vec<u8>, String> {
+        if query.trim().is_empty() || query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err("Invalid search query".into());
+        }
+        let _operation = self.0.operation.lock().await;
+        let active = self.0.active.lock().await.clone().ok_or("No PDF is open")?;
+        if !active_document_matches(Some(&active), &id, generation) {
+            return Err("Document changed; search highlights request is stale".into());
+        }
+        if page_index >= active.page_count {
+            return Err("Page index is out of range".into());
+        }
+        let mut payload = Vec::with_capacity(31 + query.len());
+        payload.extend_from_slice(&active.tab);
+        payload.extend_from_slice(&generation.to_be_bytes());
+        payload.extend_from_slice(&page_index.to_be_bytes());
+        payload.push(u8::from(match_case) | (u8::from(whole_word) << 1));
+        payload.extend_from_slice(&(query.len() as u16).to_be_bytes());
+        payload.extend_from_slice(query.as_bytes());
+        let conn = self.connection().await?;
+        let reply = match conn
+            .request(
+                self.request(Kind::GetSearchRects, payload)?,
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                if !conn.alive.load(Ordering::SeqCst) {
+                    self.0.active.lock().await.take();
+                }
+                return Err(error);
+            }
+        };
+        if reply.kind != Kind::SearchRects
+            || reply.payload.len() < 4
+            || reply.payload.len() > MAX_CONTROL_PAYLOAD
+        {
+            conn.fail("malformed SEARCH_RECTS response".into()).await;
+            return Err("Worker returned invalid search highlight rectangles".into());
+        }
+        Ok(reply.payload)
+    }
+
+    pub async fn get_outline(&self, id: String, generation: u64) -> Result<Vec<u8>, String> {
+        let _operation = self.0.operation.lock().await;
+        let active = self.0.active.lock().await.clone().ok_or("No PDF is open")?;
+        if !active_document_matches(Some(&active), &id, generation) {
+            return Err("Document changed; outline request is stale".into());
+        }
+        let mut payload = Vec::with_capacity(24);
+        payload.extend_from_slice(&active.tab);
+        payload.extend_from_slice(&generation.to_be_bytes());
+        let conn = self.connection().await?;
+        let reply = match conn
+            .request(
+                self.request(Kind::GetOutline, payload)?,
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                if !conn.alive.load(Ordering::SeqCst) {
+                    self.0.active.lock().await.take();
+                }
+                return Err(error);
+            }
+        };
+        if reply.kind != Kind::Outline
+            || reply.payload.len() < 4
+            || reply.payload.len() > MAX_CONTROL_PAYLOAD
+        {
+            conn.fail("malformed OUTLINE response".into()).await;
+            return Err("Worker returned an invalid document outline".into());
+        }
+        Ok(reply.payload)
+    }
+
+    pub async fn get_page_links(
+        &self,
+        id: String,
+        generation: u64,
+        page_index: u32,
+    ) -> Result<Vec<u8>, String> {
+        let _operation = self.0.operation.lock().await;
+        let active = self.0.active.lock().await.clone().ok_or("No PDF is open")?;
+        if !active_document_matches(Some(&active), &id, generation) {
+            return Err("Document changed; links request is stale".into());
+        }
+        if page_index >= active.page_count {
+            return Err("Page index is out of range".into());
+        }
+        let mut payload = Vec::with_capacity(28);
+        payload.extend_from_slice(&active.tab);
+        payload.extend_from_slice(&generation.to_be_bytes());
+        payload.extend_from_slice(&page_index.to_be_bytes());
+        let conn = self.connection().await?;
+        let reply = match conn
+            .request(
+                self.request(Kind::GetPageLinks, payload)?,
+                Duration::from_secs(15),
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                if !conn.alive.load(Ordering::SeqCst) {
+                    self.0.active.lock().await.take();
+                }
+                return Err(error);
+            }
+        };
+        if reply.kind != Kind::PageLinks
+            || reply.payload.len() < 4
+            || reply.payload.len() > MAX_CONTROL_PAYLOAD
+        {
+            conn.fail("malformed PAGE_LINKS response".into()).await;
+            return Err("Worker returned invalid page links".into());
         }
         Ok(reply.payload)
     }
@@ -1046,6 +1194,9 @@ fn expected_reply(kind: Kind) -> Option<Kind> {
         Kind::Search => Some(Kind::SearchResults),
         Kind::Print => Some(Kind::PrintResult),
         Kind::GetTextLayer => Some(Kind::TextLayer),
+        Kind::GetSearchRects => Some(Kind::SearchRects),
+        Kind::GetOutline => Some(Kind::Outline),
+        Kind::GetPageLinks => Some(Kind::PageLinks),
         _ => None,
     }
 }

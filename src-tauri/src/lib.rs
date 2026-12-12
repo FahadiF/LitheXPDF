@@ -1,10 +1,12 @@
 mod supervisor;
+mod updater;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 use supervisor::{AppState, OpenDocumentResult, PrintJobResult, TextSearchResult};
 use tauri::{Manager, RunEvent};
 use tauri_plugin_dialog::DialogExt;
+use updater::UpdateCheckResult;
 
 struct StartupPdfPath(Mutex<Option<String>>);
 
@@ -76,8 +78,9 @@ async fn open_pdf(
     state: tauri::State<'_, AppState>,
     document_id: String,
     path: String,
+    password: Option<String>,
 ) -> Result<OpenDocumentResult, String> {
-    state.open_pdf(document_id, path).await
+    state.open_pdf(document_id, path, password).await
 }
 
 #[tauri::command]
@@ -330,6 +333,72 @@ async fn get_text_layer(
 }
 
 #[tauri::command]
+async fn get_search_rects(
+    state: tauri::State<'_, AppState>,
+    document_id: String,
+    generation: u64,
+    page_index: u32,
+    query: String,
+    match_case: bool,
+    whole_word: bool,
+) -> Result<tauri::ipc::Response, String> {
+    state
+        .get_search_rects(
+            document_id,
+            generation,
+            page_index,
+            query,
+            match_case,
+            whole_word,
+        )
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
+#[tauri::command]
+async fn get_outline(
+    state: tauri::State<'_, AppState>,
+    document_id: String,
+    generation: u64,
+) -> Result<tauri::ipc::Response, String> {
+    state
+        .get_outline(document_id, generation)
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
+#[tauri::command]
+async fn get_page_links(
+    state: tauri::State<'_, AppState>,
+    document_id: String,
+    generation: u64,
+    page_index: u32,
+) -> Result<tauri::ipc::Response, String> {
+    state
+        .get_page_links(document_id, generation, page_index)
+        .await
+        .map(tauri::ipc::Response::new)
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_external_url(url).await
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    updater::check_for_updates().await
+}
+
+#[tauri::command]
+async fn download_and_launch_update(
+    download_url: String,
+    file_name: String,
+) -> Result<String, String> {
+    updater::download_and_launch_update(download_url, file_name).await
+}
+
+#[tauri::command]
 fn show_in_explorer(path: String) -> Result<(), String> {
     std::process::Command::new("explorer")
         .args(["/select,", &path])
@@ -376,6 +445,12 @@ pub fn run() {
             cancel_render,
             close_pdf,
             get_text_layer,
+            get_search_rects,
+            get_outline,
+            get_page_links,
+            open_external_url,
+            check_for_updates,
+            download_and_launch_update,
             show_in_explorer,
             get_app_version
         ])

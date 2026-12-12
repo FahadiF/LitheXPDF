@@ -1,7 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { parseRenderResponse, PdfReaderUi, type ReaderBridge, coalesceTextSpans, mergeLineRects } from "./reader";
+import {
+  coalesceTextSpans,
+  mergeLineRects,
+  parseOutlineBuffer,
+  parsePageLinksBuffer,
+  parseRenderResponse,
+  parseSearchRectsBuffer,
+  PdfReaderUi,
+  type ReaderBridge,
+} from "./reader";
 import { LocalBookmarkStore, type Bookmark, type BookmarkStore } from "./bookmarks";
 import { installThemeToggle } from "./theme";
 
@@ -32,6 +41,11 @@ describe("bounded render response parsing", () => {
   });
   it("keeps the hidden display override in the stylesheet", () => {
     expect(stylesheet).toMatch(/\[hidden\]\s*\{\s*display:\s*none\s*!important;/);
+  });
+  it("uses flex layout for workspace so hiding the sidebar never collapses the viewer", () => {
+    expect(stylesheet).toMatch(/\.workspace\s*\{[^}]*display:\s*flex;/s);
+    expect(stylesheet).toMatch(/\.viewer\s*\{[^}]*flex:\s*1\s+1\s+auto;/s);
+    expect(stylesheet).toMatch(/\.loading-state\s*\{[^}]*display:\s*flex;/s);
   });
   it("rejects stale page, wrong tab, bad length, and invalid bitmap bounds", () => {
     expect(() => parseRenderResponse(pageFrame(1), { documentId: id, generation: 7, pageIndex: 0 })).toThrow(/stale/);
@@ -840,5 +854,425 @@ describe("text selection and coalescing", () => {
     expect(merged[1]!.y).toBe(42);
     expect(merged[1]!.w).toBe(60);
     expect(merged[1]!.h).toBe(16);
+  });
+});
+
+describe("phase 2 protocol parsers and reader workflows", () => {
+  function encodeSearchRects(rects: Array<{ matchIndex: number; x: number; y: number; w: number; h: number }>): ArrayBuffer {
+    const buf = new ArrayBuffer(4 + rects.length * 18);
+    const view = new DataView(buf);
+    view.setUint32(0, rects.length, false);
+    let offset = 4;
+    for (const r of rects) {
+      view.setUint16(offset, r.matchIndex, false);
+      view.setFloat32(offset + 2, r.x, false);
+      view.setFloat32(offset + 6, r.y, false);
+      view.setFloat32(offset + 10, r.w, false);
+      view.setFloat32(offset + 14, r.h, false);
+      offset += 18;
+    }
+    return buf;
+  }
+
+  function encodeOutline(items: Array<{ depth: number; pageIndex: number; title: string }>): ArrayBuffer {
+    const encoder = new TextEncoder();
+    const encoded = items.map((item) => ({ ...item, bytes: encoder.encode(item.title) }));
+    const totalBytes = 4 + encoded.reduce((sum, item) => sum + 7 + item.bytes.byteLength, 0);
+    const buf = new ArrayBuffer(totalBytes);
+    const view = new DataView(buf);
+    view.setUint32(0, encoded.length, false);
+    let offset = 4;
+    for (const item of encoded) {
+      view.setUint8(offset, item.depth);
+      view.setInt32(offset + 1, item.pageIndex, false);
+      view.setUint16(offset + 5, item.bytes.byteLength, false);
+      offset += 7;
+      new Uint8Array(buf, offset, item.bytes.byteLength).set(item.bytes);
+      offset += item.bytes.byteLength;
+    }
+    return buf;
+  }
+
+  function encodePageLinks(
+    links: Array<
+      | { kind: "page"; x: number; y: number; w: number; h: number; targetPage: number }
+      | { kind: "uri"; x: number; y: number; w: number; h: number; uri: string }
+    >,
+  ): ArrayBuffer {
+    const encoder = new TextEncoder();
+    const parts = links.map((l) => (l.kind === "uri" ? { ...l, bytes: encoder.encode(l.uri) } : l));
+    const totalBytes = 4 + parts.reduce((sum, p) => sum + 17 + (p.kind === "page" ? 4 : 2 + p.bytes.byteLength), 0);
+    const buf = new ArrayBuffer(totalBytes);
+    const view = new DataView(buf);
+    view.setUint32(0, parts.length, false);
+    let offset = 4;
+    for (const p of parts) {
+      view.setUint8(offset, p.kind === "page" ? 1 : 2);
+      view.setFloat32(offset + 1, p.x, false);
+      view.setFloat32(offset + 5, p.y, false);
+      view.setFloat32(offset + 9, p.w, false);
+      view.setFloat32(offset + 13, p.h, false);
+      offset += 17;
+      if (p.kind === "page") {
+        view.setUint32(offset, p.targetPage, false);
+        offset += 4;
+      } else {
+        view.setUint16(offset, p.bytes.byteLength, false);
+        offset += 2;
+        new Uint8Array(buf, offset, p.bytes.byteLength).set(p.bytes);
+        offset += p.bytes.byteLength;
+      }
+    }
+    return buf;
+  }
+
+  function mountFullPhase2Dom(): Map<string, string> {
+    document.head.innerHTML = `<style>${stylesheet}</style>`;
+    const storageValues = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (key: string) => storageValues.get(key) ?? null,
+        setItem: (key: string, value: string) => { storageValues.set(key, value); },
+        removeItem: (key: string) => { storageValues.delete(key); },
+        clear: () => storageValues.clear(),
+        key: (index: number) => [...storageValues.keys()][index] ?? null,
+        get length() { return storageValues.size; },
+      } as Storage,
+    });
+    document.body.innerHTML = `<main>
+      <button id="open-button"></button><button id="close-button"></button>
+      <button id="previous-button"></button><button id="next-button"></button>
+      <button id="sidebar-toggle"></button>
+      <button id="reading-filter-toggle" data-filter="normal"></button>
+      <button id="find-toggle"></button>
+      <input id="page-number" type="number"/><span id="page-total"></span>
+      <span id="document-name"></span><span id="status-text"></span><span id="page-size"></span>
+      <span id="reading-filter-badge" hidden></span>
+      <button id="bookmark-current"></button><button id="bookmarks-toggle"></button>
+      <aside id="nav-sidebar" hidden>
+        <button data-sidebar-tab="thumbnails" aria-selected="true"></button>
+        <button data-sidebar-tab="outline" aria-selected="false"></button>
+        <button data-sidebar-tab="bookmarks" aria-selected="false"></button>
+        <button id="sidebar-close"></button>
+        <div id="thumbnails-pane"><div id="thumbnail-list"></div></div>
+        <div id="outline-pane" hidden><p id="outline-empty"></p><ul id="outline-list"></ul></div>
+        <div id="bookmarks-panel" hidden><button id="bookmarks-panel-close"></button><p id="bookmarks-empty"></p><ul id="bookmark-list"></ul></div>
+      </aside>
+      <aside id="search-panel" hidden>
+        <form id="search-form">
+          <input id="search-input"/><span id="search-match-counter"></span>
+          <button id="search-prev" type="button"></button><button id="search-next" type="button"></button>
+          <button id="search-button" type="submit"></button>
+          <button id="search-list-toggle" type="button"></button>
+          <button id="search-panel-close" type="button"></button>
+        </form>
+        <input id="search-match-case" type="checkbox"/><input id="search-whole-word" type="checkbox"/>
+        <p id="search-summary"></p><ol id="search-results" hidden></ol>
+      </aside>
+      <dialog id="print-dialog">
+        <p id="print-document-summary"></p><p id="print-current-summary"></p>
+        <p id="print-all-summary"></p><p id="print-range-summary"></p>
+        <input id="print-all-pages" type="radio" name="print-scope" value="allPages" />
+        <input id="print-range-start" type="number" /><input id="print-range-end" type="number" />
+        <p id="print-error" hidden></p><button id="print-confirm" type="button"></button>
+      </dialog>
+      <dialog id="password-dialog">
+        <p id="password-document-name"></p>
+        <form id="password-form">
+          <input id="pdf-password-input" type="password" />
+          <button id="pdf-password-toggle" type="button">Show</button>
+          <p id="pdf-password-error" hidden></p>
+          <button id="password-cancel" type="button"></button>
+          <button id="password-cancel-x" type="button"></button>
+          <button id="password-submit" type="submit"></button>
+        </form>
+      </dialog>
+      <dialog id="update-dialog">
+        <h2 id="update-title"></h2>
+        <div id="update-version-row" hidden>
+          <span id="update-current-badge"></span><span id="update-latest-badge"></span><span id="update-arch-badge"></span>
+        </div>
+        <div id="update-notes-wrap" hidden><pre id="update-notes"></pre></div>
+        <p id="update-status"></p>
+        <button id="update-skip" type="button" hidden></button>
+        <button id="update-open-release" type="button" hidden></button>
+        <button id="update-install" type="button" hidden></button>
+        <button id="update-close-btn" type="button"></button>
+      </dialog>
+      <small id="settings-update-status"></small>
+      <section id="viewer">
+        <div id="loading-state" hidden></div>
+        <div id="page-stack" hidden><img id="page-image" hidden></div>
+        <div id="empty-state"></div>
+        <div id="error-state" hidden></div>
+      </section>
+    </main>`;
+    return storageValues;
+  }
+
+  it("parses binary search rects, outline items, and page links with bounds checks", () => {
+    const rects = parseSearchRectsBuffer(encodeSearchRects([
+      { matchIndex: 0, x: 10, y: 20, w: 40, h: 12 },
+      { matchIndex: 1, x: 100, y: 50, w: 60, h: 14 },
+    ]));
+    expect(rects).toHaveLength(2);
+    expect(rects[0]).toEqual({ matchIndex: 0, x: 10, y: 20, w: 40, h: 12 });
+    expect(rects[1]?.matchIndex).toBe(1);
+    expect(parseSearchRectsBuffer(new ArrayBuffer(2))).toEqual([]);
+
+    const outline = parseOutlineBuffer(encodeOutline([
+      { depth: 0, pageIndex: 0, title: "Chapter 1" },
+      { depth: 1, pageIndex: -1, title: "Unlinked Section" },
+      { depth: 1, pageIndex: 4, title: "Section 1.2" },
+    ]));
+    expect(outline).toEqual([
+      { depth: 0, pageIndex: 0, title: "Chapter 1" },
+      { depth: 1, pageIndex: null, title: "Unlinked Section" },
+      { depth: 1, pageIndex: 4, title: "Section 1.2" },
+    ]);
+
+    const links = parsePageLinksBuffer(encodePageLinks([
+      { kind: "page", x: 12, y: 34, w: 56, h: 14, targetPage: 3 },
+      { kind: "uri", x: 80, y: 90, w: 120, h: 16, uri: "https://example.com" },
+    ]));
+    expect(links).toEqual([
+      { kind: "page", x: 12, y: 34, w: 56, h: 14, targetPage: 3 },
+      { kind: "uri", x: 80, y: 90, w: 120, h: 16, uri: "https://example.com" },
+    ]);
+  });
+
+  it("prompts for a password on encrypted PDFs, retries on wrong password, and unlocks on correct password", async () => {
+    mountFullPhase2Dom();
+    const bridge: ReaderBridge = {
+      pickPdf: async () => null,
+      invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+        if (command === "open_pdf") {
+          const password = args?.password;
+          if (password === undefined) throw new Error("PASSWORD_REQUIRED: PDF requires a password");
+          if (password !== "secret123") throw new Error("PASSWORD_INCORRECT: Invalid password");
+          return { document_id: String(args?.documentId ?? id), generation: 1, page_count: 2, page_width_points: 600, page_height_points: 800 } as never;
+        }
+        if (command === "render_page") {
+          return pageFrame(Number(args?.pageIndex ?? 0), 1, undefined, String(args?.documentId ?? id)) as never;
+        }
+        return undefined as never;
+      }),
+      createObjectURL: () => "blob:encrypted-page",
+      revokeObjectURL: vi.fn(),
+    };
+
+    const ui = new PdfReaderUi(document, bridge);
+    await ui.open("C:\\Docs\\locked.pdf");
+
+    const dialog = document.querySelector<HTMLDialogElement>("#password-dialog")!;
+    const input = document.querySelector<HTMLInputElement>("#pdf-password-input")!;
+    const err = document.querySelector<HTMLElement>("#pdf-password-error")!;
+    const form = document.querySelector<HTMLFormElement>("#password-form")!;
+
+    expect(dialog.hasAttribute("open") || dialog.open).toBe(true);
+    expect(err.hidden).toBe(true);
+
+    // Try wrong password
+    input.value = "wrong";
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(err.hidden).toBe(false));
+    expect(err.textContent).toContain("Incorrect password");
+
+    // Try right password
+    input.value = "secret123";
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(document.querySelectorAll(".page-slot")).toHaveLength(2));
+    expect(bridge.invoke).toHaveBeenCalledWith("open_pdf", expect.objectContaining({ password: "secret123" }));
+    await ui.close();
+  });
+
+  it("renders on-page search highlights and steps between matches", async () => {
+    mountFullPhase2Dom();
+    const bridge: ReaderBridge = {
+      pickPdf: async () => null,
+      invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+        if (command === "open_pdf") {
+          return { document_id: String(args?.documentId ?? id), generation: 7, page_count: 3, page_width_points: 600, page_height_points: 800 } as never;
+        }
+        if (command === "render_page") {
+          return pageFrame(Number(args?.pageIndex ?? 0), 7, undefined, String(args?.documentId ?? id)) as never;
+        }
+        if (command === "search_text") {
+          return {
+            matches: [
+              { page_index: 0, text: "alpha first" },
+              { page_index: 0, text: "alpha second" },
+              { page_index: 2, text: "alpha third" },
+            ],
+            truncated: false,
+          } as never;
+        }
+        if (command === "get_search_rects") {
+          if (args?.pageIndex === 0) {
+            return encodeSearchRects([
+              { matchIndex: 0, x: 60, y: 80, w: 60, h: 16 },
+              { matchIndex: 1, x: 180, y: 240, w: 60, h: 16 },
+            ]) as never;
+          }
+          if (args?.pageIndex === 2) {
+            return encodeSearchRects([{ matchIndex: 0, x: 120, y: 160, w: 60, h: 16 }]) as never;
+          }
+        }
+        return undefined as never;
+      }),
+      createObjectURL: () => "blob:search-hl",
+      revokeObjectURL: vi.fn(),
+    };
+
+    const ui = new PdfReaderUi(document, bridge);
+    await ui.open("C:\\Docs\\highlights.pdf");
+
+    const input = document.querySelector<HTMLInputElement>("#search-input")!;
+    input.value = "alpha";
+    document.querySelector<HTMLFormElement>("#search-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+
+    await vi.waitFor(() => {
+      const boxes = document.querySelectorAll(".search-highlight-rect");
+      expect(boxes).toHaveLength(2);
+      expect(boxes[0]?.classList.contains("active")).toBe(true);
+      expect(boxes[1]?.classList.contains("active")).toBe(false);
+    });
+    expect(document.querySelector("#search-match-counter")?.textContent).toBe("1 / 3");
+
+    // Next match on same page
+    document.querySelector<HTMLButtonElement>("#search-next")!.click();
+    await vi.waitFor(() => {
+      const boxes = document.querySelectorAll(".search-highlight-rect");
+      expect(boxes[1]?.classList.contains("active")).toBe(true);
+    });
+    expect(document.querySelector("#search-match-counter")?.textContent).toBe("2 / 3");
+
+    // Next match jumps to page 3
+    document.querySelector<HTMLButtonElement>("#search-next")!.click();
+    await vi.waitFor(() => {
+      expect(document.querySelector<HTMLInputElement>("#page-number")?.value).toBe("3");
+    });
+    expect(document.querySelector("#search-match-counter")?.textContent).toBe("3 / 3");
+    await ui.close();
+  });
+
+  it("renders clickable internal/external page links and outline items", async () => {
+    mountFullPhase2Dom();
+    const bridge: ReaderBridge = {
+      pickPdf: async () => null,
+      invoke: vi.fn(async (command: string, args?: Record<string, unknown>) => {
+        if (command === "open_pdf") {
+          return { document_id: String(args?.documentId ?? id), generation: 7, page_count: 5, page_width_points: 500, page_height_points: 1000 } as never;
+        }
+        if (command === "render_page") {
+          return pageFrame(Number(args?.pageIndex ?? 0), 7, undefined, String(args?.documentId ?? id)) as never;
+        }
+        if (command === "get_page_links" && args?.pageIndex === 0) {
+          return encodePageLinks([
+            { kind: "page", x: 50, y: 100, w: 100, h: 20, targetPage: 3 },
+            { kind: "uri", x: 50, y: 200, w: 150, h: 20, uri: "https://github.com/FahadiF/LitheXPDF" },
+          ]) as never;
+        }
+        if (command === "get_outline") {
+          return encodeOutline([
+            { depth: 0, pageIndex: 4, title: "Appendix" },
+          ]) as never;
+        }
+        return undefined as never;
+      }),
+      createObjectURL: () => "blob:links",
+      revokeObjectURL: vi.fn(),
+    };
+
+    const ui = new PdfReaderUi(document, bridge);
+    await ui.open("C:\\Docs\\links.pdf");
+
+    await vi.waitFor(() => expect(document.querySelectorAll(".pdf-link-hotspot")).toHaveLength(2));
+    const hotspots = [...document.querySelectorAll<HTMLButtonElement>(".pdf-link-hotspot")];
+    // External link click calls open_external_url
+    hotspots[1]!.click();
+    expect(bridge.invoke).toHaveBeenCalledWith("open_external_url", { url: "https://github.com/FahadiF/LitheXPDF" });
+
+    // Internal link click navigates to page 4 (index 3)
+    hotspots[0]!.click();
+    await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>("#page-number")?.value).toBe("4"));
+
+    // Open sidebar and switch to outline tab
+    document.querySelector<HTMLButtonElement>("#sidebar-toggle")!.click();
+    document.querySelector<HTMLButtonElement>('[data-sidebar-tab="outline"]')!.click();
+    await vi.waitFor(() => expect(document.querySelector(".outline-item-btn")?.textContent).toContain("Appendix"));
+    document.querySelector<HTMLButtonElement>(".outline-item-btn")!.click();
+    await vi.waitFor(() => expect(document.querySelector<HTMLInputElement>("#page-number")?.value).toBe("5"));
+    await ui.close();
+  });
+
+  it("cycles reading page filters and persists the selection", () => {
+    const storage = mountFullPhase2Dom();
+    const bridge: ReaderBridge = {
+      pickPdf: async () => null,
+      invoke: vi.fn(async () => undefined as never),
+    };
+    new PdfReaderUi(document, bridge);
+    const toggle = document.querySelector<HTMLButtonElement>("#reading-filter-toggle")!;
+    const badge = document.querySelector<HTMLElement>("#reading-filter-badge")!;
+
+    expect(document.documentElement.dataset.readingFilter).toBe("normal");
+    expect(badge.hidden).toBe(true);
+
+    toggle.click();
+    expect(document.documentElement.dataset.readingFilter).toBe("dark");
+    expect(badge.hidden).toBe(false);
+    expect(storage.get("lithexpdf.readingFilter.v1")).toBe("dark");
+
+    toggle.click();
+    expect(document.documentElement.dataset.readingFilter).toBe("sepia");
+    expect(storage.get("lithexpdf.readingFilter.v1")).toBe("sepia");
+
+    toggle.click();
+    expect(document.documentElement.dataset.readingFilter).toBe("normal");
+    expect(badge.hidden).toBe(true);
+  });
+
+  it("displays available GitHub updates and invokes download or skip cleanly", async () => {
+    const storage = mountFullPhase2Dom();
+    const bridge: ReaderBridge = {
+      pickPdf: async () => null,
+      invoke: vi.fn(async (command: string) => {
+        if (command === "check_for_updates") {
+          return {
+            current_version: "0.2.1",
+            latest_version: "0.3.0",
+            update_available: true,
+            release_url: "https://github.com/FahadiF/LitheXPDF/releases/tag/v0.3.0",
+            release_notes: "- Sidebar thumbnails\n- Search highlights",
+            asset_name: "LitheXPDF_0.3.0_x64_en-US.msi",
+            asset_download_url: "https://github.com/FahadiF/LitheXPDF/releases/download/v0.3.0/LitheXPDF_0.3.0_x64_en-US.msi",
+            arch: "x64",
+          } as never;
+        }
+        if (command === "download_and_launch_update") return "C:\\Temp\\LitheXPDF_0.3.0_x64_en-US.msi" as never;
+        return undefined as never;
+      }),
+    };
+
+    const ui = new PdfReaderUi(document, bridge);
+    await ui.checkForUpdates(true);
+
+    expect(document.querySelector("#update-title")?.textContent).toContain("0.3.0");
+    expect(document.querySelector("#update-notes")?.textContent).toContain("Sidebar thumbnails");
+    const installBtn = document.querySelector<HTMLButtonElement>("#update-install")!;
+    expect(installBtn.hidden).toBe(false);
+
+    installBtn.click();
+    await vi.waitFor(() => {
+      expect(bridge.invoke).toHaveBeenCalledWith("download_and_launch_update", {
+        downloadUrl: "https://github.com/FahadiF/LitheXPDF/releases/download/v0.3.0/LitheXPDF_0.3.0_x64_en-US.msi",
+        fileName: "LitheXPDF_0.3.0_x64_en-US.msi",
+      });
+    });
+
+    document.querySelector<HTMLButtonElement>("#update-skip")!.click();
+    expect(storage.get("lithexpdf.skippedUpdateVersion.v1")).toBe("0.3.0");
   });
 });

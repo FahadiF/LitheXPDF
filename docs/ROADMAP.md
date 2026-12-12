@@ -40,9 +40,23 @@ Current stable release: **v0.2.1**
 
 ---
 
+## In Development (Phase 2 — Implemented on `main`)
+
+### Navigation, Search, Security, Updates & UI Redesign
+- **Redesigned reader UI** — single-row 50px top bar with grouped controls, tabbed Preferences modal (`Rendering`, `Reading & Session`, `Updates`, `Windows`), Keyboard Shortcuts cheatsheet (`F1` / `?`), and tab-bar overflow scroll + searchable All-Tabs switcher
+- **Collapsible left navigation sidebar (`Ctrl+B`)** — lazy-rendered bounded page thumbnails (24-image LRU), PDF Table of Contents (outline tree), and unified bookmarks pane
+- **On-page search highlighting** — floating `Ctrl+F` Find bar with yellow match overlays, orange active-match focus scrolling, Next/Prev (`Enter`/`Shift+Enter`/`F3`), and expandable match list
+- **Clickable PDF hyperlinks** — internal page destinations and validated external `http(s)`/`mailto` links
+- **Encrypted PDF support** — password unlock dialog with incorrect-password retry and clean cancel handling
+- **Reading Page Filters** — non-destructive `Normal`, `Dark page`, and `Warm sepia` page filters
+- **In-app GitHub Releases updater** — native Windows WinHTTP client checking latest releases at startup (configurable) or manually, with strict GitHub host allowlist, MSI magic-byte validation, and architecture-matched `x64`/`x86` installer download & launch
+- **Performance & CI upgrades** — Fast/Sub PNG worker encoding, Rust-side word coalescing in `GET_TEXT_LAYER`, debounced smooth zoom + `Ctrl+Wheel`, modularized TypeScript architecture, and automated `windows-x86` CI builds
+
+---
+
 ## Upcoming
 
-### v0.3.0 — Annotation layer
+### v0.3.x — Annotation layer
 Core annotation support saved as a copy of the original document:
 
 - **Highlight** — select text, apply a color highlight (yellow, green, pink)
@@ -51,21 +65,14 @@ Core annotation support saved as a copy of the original document:
 - Annotations always save as `{filename} (annotated).pdf`; original is never overwritten
 - Annotation toolbar with mode buttons (pointer, highlight, pen, note)
 
-### v0.3.x — Polish and reliability
-- Encrypted PDF support — password prompt on open
-- Robust error dialogs on corrupt or unsupported PDFs
-- Thumbnail sidebar (page strip) — click to jump to any page
-- Keyboard shortcut to toggle sidebar
-
 ### v0.4.0 — Export and extraction
 - Copy selected text as formatted Markdown
 - Table detection and CSV export for selected table regions
 
-### v0.5.0 — Reading experience & navigation
-- Table of contents panel (PDF outline/bookmarks tree)
+### v0.5.0 — Advanced viewing modes
 - Presentation / fullscreen reading mode
 - Two-page side-by-side view
-- Hyperlink support — clickable internal document jumps and external URLs
+- Robust recovery dialogs on corrupt or unsupported PDFs
 
 ### v1.0.0 — Stable release gates
 Before tagging 1.0:

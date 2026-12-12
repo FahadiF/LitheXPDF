@@ -1,15 +1,90 @@
-import type { InvokeArgs } from "@tauri-apps/api/core";
 import { LocalBookmarkStore, type Bookmark, type BookmarkStore } from "./bookmarks";
+import {
+  parseOutlineBuffer,
+  parsePageLinksBuffer,
+  parseRenderResponse,
+  parseSearchRectsBuffer,
+  parseTextLayerBuffer,
+  targetDimensions,
+  uuidBytes,
+  validateTextSearchResponse,
+} from "./protocol";
+import {
+  AUTO_UPDATE_CHECK_KEY,
+  clampZoom,
+  DEFAULT_PDF_FIRST_RUN_SEEN_KEY,
+  DEFAULT_PDF_STARTUP_PROMPT_KEY,
+  MAX_RECENT_FILES,
+  MAX_TABS,
+  normalizeLocalPath,
+  normalizeRotation,
+  readAutoUpdateEnabled,
+  readHighQualityRendering,
+  readReadingFilter,
+  readRecentPaths,
+  readRenderMode,
+  readSavedSession,
+  readSessionRestoreEnabled,
+  readSkippedUpdateVersion,
+  READING_FILTER_KEY,
+  RECENT_STORAGE_KEY,
+  RENDER_MODE_STORAGE_KEY,
+  RENDER_QUALITY_STORAGE_KEY,
+  SESSION_RESTORE_KEY,
+  SESSION_TABS_KEY,
+  SKIPPED_UPDATE_VERSION_KEY,
+  type SavedSession,
+} from "./storage";
+import { coalesceTextSpans, mergeLineRects } from "./text-selection";
+import type {
+  LocalRect,
+  OpenPdfResult,
+  OutlineItem,
+  PageImageFormat,
+  PageLink,
+  PageRotation,
+  ParsedPage,
+  PrintScope,
+  ReaderBridge,
+  ReaderTab,
+  ReadingFilter,
+  RenderIdentity,
+  RenderMode,
+  SearchRect,
+  SidebarTab,
+  TextSearchMatch,
+  TextSearchResponse,
+  TextSpan,
+  UpdateCheckResult,
+} from "./types";
 
-const HEADER = 20;
-const IMAGE_MAX = 32 * 1024 * 1024;
-const METADATA_MAX = 4 * 1024;
-const MAX_DIMENSION = 8192;
-const MAX_PIXELS = 8_388_608;
-const MAX_SEARCH_RESULTS = 250;
-const MAX_SEARCH_EXCERPT_BYTES = 128;
-const VERSION = 2;
-const PAGE_KIND = 0x8003;
+export {
+  coalesceTextSpans,
+  mergeLineRects,
+  parseOutlineBuffer,
+  parsePageLinksBuffer,
+  parseRenderResponse,
+  parseSearchRectsBuffer,
+  parseTextLayerBuffer,
+};
+export type {
+  LocalRect,
+  OpenPdfResult,
+  OutlineItem,
+  PageImageFormat,
+  PageLink,
+  ParsedPage,
+  ReaderBridge,
+  ReadingFilter,
+  RenderIdentity,
+  SearchRect,
+  SidebarTab,
+  TextSearchMatch,
+  TextSearchResponse,
+  UpdateCheckResult,
+};
+
+const APP_VERSION = "0.2.1";
 const PREFETCH_INITIAL_DELAY_MS = 250;
 const PREFETCH_CONTINUATION_DELAY_MS = 16;
 const PREFETCH_NEARBY_PAGES = 3;
@@ -19,43 +94,9 @@ const PREFETCH_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const DECODED_PAGE_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const PAGE_CACHE_BACKTRACK = 2;
 const PAGE_CACHE_MAX_PAGES = 30;
-const MAX_TABS = 100;
-const MAX_RECENT_FILES = 10;
 const MAX_PRINT_JOB_PAGES = 10_000;
-const RECENT_STORAGE_KEY = "lithexpdf.recent";
-const RENDER_MODE_STORAGE_KEY = "lithexpdf.renderMode.v3";
-const RENDER_QUALITY_STORAGE_KEY = "lithexpdf.renderQuality.v1";
-const DEFAULT_PDF_STARTUP_PROMPT_KEY = "lithexpdf.defaultPdfStartupPrompt.v1";
-const DEFAULT_PDF_FIRST_RUN_SEEN_KEY = "lithexpdf.defaultPdfFirstRunSeen.v1";
-const SESSION_RESTORE_KEY = "lithexpdf.sessionRestore.v1";
-const SESSION_TABS_KEY = "lithexpdf.sessionTabs.v1";
-const APP_VERSION = "0.2.1";
-const MAX_TEXT_LAYER_BYTES = 60 * 1024;
-
-type RenderMode = "current" | "nearby" | "balanced" | "maximum";
-type PageRotation = 0 | 90 | 180 | 270;
-export type PageImageFormat = "png" | "jpg";
-type PrintScope = "currentPage" | "allPages" | "range";
-
-interface ReaderTab {
-  id: string;
-  path: string;
-  name: string;
-  pageIndex: number;
-  zoom: number;
-  rotation: PageRotation;
-  scrollTop: number;
-  scrollLeft: number;
-}
-
-interface PrefetchTask {
-  pageIndex: number;
-  requestToken: string;
-  generationToken: number;
-  cancelled: boolean;
-  promoted: boolean;
-  promise: Promise<ArrayBuffer | undefined>;
-}
+const THUMBNAIL_CACHE_MAX = 24;
+const ZOOM_DEBOUNCE_MS = 120;
 
 interface CachedPageImage {
   image: HTMLImageElement;
@@ -65,69 +106,13 @@ interface CachedPageImage {
   loaded: boolean;
 }
 
-interface TextSpan { t: string; x: number; y: number; w: number; h: number; }
-
-export interface OpenPdfResult {
-  document_id: string;
-  generation: number;
-  page_count: number;
-  page_width_points: number;
-  page_height_points: number;
-}
-
-export interface RenderIdentity {
-  documentId: string;
-  generation: number;
+interface PrefetchTask {
   pageIndex: number;
-  tabId?: Uint8Array;
-}
-
-export interface ParsedPage { requestId: bigint; width: number; height: number; png: Uint8Array; }
-
-export interface TextSearchMatch { page_index: number; text: string; }
-export interface TextSearchResponse { matches: TextSearchMatch[]; truncated: boolean; }
-
-export function parseRenderResponse(buffer: ArrayBuffer, expected: RenderIdentity): ParsedPage {
-  if (buffer.byteLength < HEADER + 42 || buffer.byteLength > HEADER + IMAGE_MAX + METADATA_MAX) throw new Error("The PDF worker returned a response with an invalid size.");
-  const bytes = new Uint8Array(buffer);
-  if (bytes[0] !== 0x50 || bytes[1] !== 0x44 || bytes[2] !== 0x46 || bytes[3] !== 0x57) throw new Error("The PDF worker response has an invalid signature.");
-  const view = new DataView(buffer);
-  if (view.getUint16(4, false) !== VERSION) throw new Error("This PDF worker protocol version is not supported.");
-  if (view.getUint16(6, false) !== PAGE_KIND) throw new Error("The PDF worker response is not a page image.");
-  const requestId = view.getBigUint64(8, false);
-  if (requestId === 0n) throw new Error("The PDF worker returned an invalid request identifier.");
-  const payloadLength = view.getUint32(16, false);
-  if (payloadLength > IMAGE_MAX + METADATA_MAX || HEADER + payloadLength !== bytes.byteLength) throw new Error("The PDF worker response length is invalid.");
-  const tabId = bytes.subarray(HEADER, HEADER + 16);
-  const generation = view.getBigUint64(HEADER + 16, false);
-  const pageIndex = view.getUint32(HEADER + 24, false);
-  const width = view.getUint32(HEADER + 28, false);
-  const height = view.getUint32(HEADER + 32, false);
-  const contentType = view.getUint16(HEADER + 36, false);
-  const imageLength = view.getUint32(HEADER + 38, false);
-  if (expected.tabId && !equalBytes(tabId, expected.tabId)) throw new Error("The PDF page belongs to a different document.");
-  if (generation !== BigInt(expected.generation) || pageIndex !== expected.pageIndex) throw new Error("The PDF page is stale and was discarded.");
-  if (contentType !== 1) throw new Error("The PDF worker returned an unsupported image format.");
-  const pixels = BigInt(width) * BigInt(height);
-  if (width === 0 || height === 0 || width > MAX_DIMENSION || height > MAX_DIMENSION || pixels > BigInt(MAX_PIXELS) || pixels * 4n > 32n * 1024n * 1024n) throw new Error("The PDF worker returned image dimensions outside the allowed limits.");
-  if (imageLength === 0 || imageLength > IMAGE_MAX || payloadLength - 42 !== imageLength) throw new Error("The PDF worker image payload length is invalid.");
-  const png = bytes.subarray(HEADER + 42);
-  if (png[0] !== 0x89 || png[1] !== 0x50 || png[2] !== 0x4e || png[3] !== 0x47) throw new Error("The PDF worker image is not a PNG.");
-  return { requestId, width, height, png };
-}
-
-function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
-  return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-export interface ReaderBridge {
-  pickPdf(): Promise<string | string[] | null>;
-  invoke<T>(command: string, args?: InvokeArgs): Promise<T>;
-  isDesktop?: boolean;
-  createObjectURL?(blob: Blob): string;
-  revokeObjectURL?(url: string): void;
-  bookmarks?: BookmarkStore;
-  savePageImage?(format: PageImageFormat, pageNumber: number, data: ArrayBuffer, documentName?: string): Promise<boolean>;
+  requestToken: string;
+  generationToken: number;
+  cancelled: boolean;
+  promoted: boolean;
+  promise: Promise<ArrayBuffer | undefined>;
 }
 
 export class PdfReaderUi {
@@ -150,20 +135,32 @@ export class PdfReaderUi {
   private readonly bookmarkButton: HTMLButtonElement;
   private readonly bookmarksToggle: HTMLButtonElement;
   private readonly bookmarksPanel: HTMLElement;
-  private readonly bookmarksList: HTMLElement;
+  private readonly bookmarksList: HTMLUListElement;
   private readonly bookmarksEmpty: HTMLElement;
   private readonly searchForm: HTMLFormElement;
   private readonly searchInput: HTMLInputElement;
   private readonly searchButton: HTMLButtonElement;
   private readonly searchPanel: HTMLElement;
   private readonly searchSummary: HTMLElement;
-  private readonly searchResults: HTMLElement;
+  private readonly searchResults: HTMLOListElement;
   private readonly searchMatchCase: HTMLInputElement;
   private readonly searchWholeWord: HTMLInputElement;
+  private readonly searchMatchCounter: HTMLElement | null;
+  private readonly searchPrevButton: HTMLButtonElement | null;
+  private readonly searchNextButton: HTMLButtonElement | null;
+  private readonly searchListToggle: HTMLButtonElement | null;
+  private readonly findToggleButton: HTMLButtonElement | null;
   private readonly bookmarkStore: BookmarkStore;
   private readonly tabStrip: HTMLElement | null;
   private readonly tabsEmpty: HTMLElement | null;
   private readonly newTabButton: HTMLButtonElement | null;
+  private readonly tabScrollLeft: HTMLButtonElement | null;
+  private readonly tabScrollRight: HTMLButtonElement | null;
+  private readonly tabSwitcherButton: HTMLButtonElement | null;
+  private readonly tabCountBadge: HTMLElement | null;
+  private readonly tabSwitcherMenu: HTMLElement | null;
+  private readonly tabSwitcherFilter: HTMLInputElement | null;
+  private readonly tabSwitcherList: HTMLElement | null;
   private readonly tabContextMenu: HTMLElement | null;
   private readonly menuButton: HTMLButtonElement | null;
   private readonly menuPanel: HTMLElement | null;
@@ -176,7 +173,13 @@ export class PdfReaderUi {
   private readonly rotateLeftButton: HTMLButtonElement | null;
   private readonly rotateRightButton: HTMLButtonElement | null;
   private readonly zoomLevel: HTMLElement | null;
-  private exportingPage = false;
+  private readonly readingFilterToggle: HTMLButtonElement | null;
+  private readonly readingFilterBadge: HTMLElement | null;
+  private readonly sidebarToggle: HTMLButtonElement | null;
+  private readonly navSidebar: HTMLElement | null;
+  private readonly thumbnailList: HTMLElement | null;
+  private readonly outlineList: HTMLUListElement | null;
+  private readonly outlineEmpty: HTMLElement | null;
   private readonly printButton: HTMLButtonElement | null;
   private readonly printDialog: HTMLDialogElement;
   private readonly printDocumentSummary: HTMLElement;
@@ -187,11 +190,15 @@ export class PdfReaderUi {
   private readonly printRangeStart: HTMLInputElement;
   private readonly printRangeEnd: HTMLInputElement;
   private readonly printError: HTMLElement;
-  private readonly tabs: ReaderTab[] = [];
+
+  private exportingPage = false;
+  private tabs: ReaderTab[] = [];
   private activeTabId?: string;
   private closedTabPaths: string[] = [];
   private tabDragState?: { tabId: string; originIndex: number; startX: number; currentIndex: number };
   private sessionRestoreEnabled = readSessionRestoreEnabled();
+  private autoUpdateEnabled = readAutoUpdateEnabled();
+  private readingFilter: ReadingFilter = readReadingFilter();
   private zoom = 1;
   private rotation: PageRotation = 0;
   private renderMode: RenderMode = readRenderMode();
@@ -207,6 +214,7 @@ export class PdfReaderUi {
   private renderToken = 0;
   private activeRequestToken?: string;
   private scrollTimer?: ReturnType<typeof setTimeout>;
+  private zoomRenderTimer?: ReturnType<typeof setTimeout>;
   private prefetchTimer?: ReturnType<typeof setTimeout>;
   private prefetchTask?: PrefetchTask;
   private readonly pageImages = new Map<number, CachedPageImage>();
@@ -214,13 +222,38 @@ export class PdfReaderUi {
   private cachedDecodedBytes = 0;
   private prefetchCursor = 0;
   private prefetchCapacityBlocked = false;
+
+  // Search state & on-page highlights
   private searchTimer?: ReturnType<typeof setTimeout>;
   private searchSequence = 0;
   private searchRunning = false;
-  private queuedSearch?: { sequence: number; documentId: string; generation: number; query: string; matchCase: boolean; wholeWord: boolean };
+  private queuedSearch?: { sequence: number; documentId: string; generation: number; query: string; matchCase: boolean; wholeWord: boolean; jumpToFirst: boolean };
+  private activeSearchQuery = "";
+  private activeSearchMatchCase = false;
+  private activeSearchWholeWord = false;
+  private searchMatches: TextSearchMatch[] = [];
+  private activeSearchMatchIndex = -1;
+  private activeSearchMatchFocused = false;
+  private readonly searchRectsCache = new Map<string, SearchRect[]>();
+
+  // Text selection, links, outline & thumbnails
   private readonly textLayerCache = new Map<number, TextSpan[]>();
   private readonly textLayerPending = new Set<string>();
+  private readonly pageLinksCache = new Map<number, PageLink[]>();
+  private readonly pageLinksPending = new Set<string>();
+  private outlineLoaded = false;
+  private outlineItems: OutlineItem[] = [];
+  private activeSidebarTab: SidebarTab = "thumbnails";
+  private readonly thumbnailUrls = new Map<number, string>();
+  private readonly thumbnailQueue: number[] = [];
+  private thumbnailRendering = false;
+  private thumbnailObserver?: IntersectionObserver;
   private selectionOverlayRafId: number | null = null;
+
+  // Password prompt & updater state
+  private pendingPasswordTabId?: string;
+  private latestUpdateInfo?: UpdateCheckResult;
+  private checkingUpdates = false;
 
   constructor(private readonly root: ParentNode, private readonly bridge: ReaderBridge) {
     this.bootstrapImage = this.required("#page-image");
@@ -252,10 +285,22 @@ export class PdfReaderUi {
     this.searchResults = this.required("#search-results");
     this.searchMatchCase = this.required("#search-match-case");
     this.searchWholeWord = this.required("#search-whole-word");
+    this.searchMatchCounter = this.optional("#search-match-counter");
+    this.searchPrevButton = this.optional<HTMLButtonElement>("#search-prev");
+    this.searchNextButton = this.optional<HTMLButtonElement>("#search-next");
+    this.searchListToggle = this.optional<HTMLButtonElement>("#search-list-toggle");
+    this.findToggleButton = this.optional<HTMLButtonElement>("#find-toggle");
     this.bookmarkStore = bridge.bookmarks ?? new LocalBookmarkStore();
     this.tabStrip = this.optional("#tab-strip");
     this.tabsEmpty = this.optional("#tabs-empty");
     this.newTabButton = this.optional<HTMLButtonElement>("#new-tab-button");
+    this.tabScrollLeft = this.optional<HTMLButtonElement>("#tab-scroll-left");
+    this.tabScrollRight = this.optional<HTMLButtonElement>("#tab-scroll-right");
+    this.tabSwitcherButton = this.optional<HTMLButtonElement>("#tab-switcher-button");
+    this.tabCountBadge = this.optional("#tab-count-badge");
+    this.tabSwitcherMenu = this.optional("#tab-switcher-menu");
+    this.tabSwitcherFilter = this.optional<HTMLInputElement>("#tab-switcher-filter");
+    this.tabSwitcherList = this.optional("#tab-switcher-list");
     this.tabContextMenu = this.optional("#tab-context-menu");
     this.menuButton = this.optional<HTMLButtonElement>("#menu-button");
     this.menuPanel = this.optional("#menu-panel");
@@ -268,6 +313,13 @@ export class PdfReaderUi {
     this.rotateLeftButton = this.optional<HTMLButtonElement>("#rotate-left-button");
     this.rotateRightButton = this.optional<HTMLButtonElement>("#rotate-right-button");
     this.zoomLevel = this.optional("#zoom-level");
+    this.readingFilterToggle = this.optional<HTMLButtonElement>("#reading-filter-toggle");
+    this.readingFilterBadge = this.optional("#reading-filter-badge");
+    this.sidebarToggle = this.optional<HTMLButtonElement>("#sidebar-toggle");
+    this.navSidebar = this.optional("#nav-sidebar");
+    this.thumbnailList = this.optional("#thumbnail-list");
+    this.outlineList = this.optional<HTMLUListElement>("#outline-list");
+    this.outlineEmpty = this.optional("#outline-empty");
     this.printButton = this.optional<HTMLButtonElement>("#print-button");
     this.printDialog = this.required<HTMLDialogElement>("#print-dialog");
     this.printDocumentSummary = this.required("#print-document-summary");
@@ -278,6 +330,7 @@ export class PdfReaderUi {
     this.printRangeStart = this.required<HTMLInputElement>("#print-range-start");
     this.printRangeEnd = this.required<HTMLInputElement>("#print-range-end");
     this.printError = this.required("#print-error");
+
     const versionElement = this.optional("#app-version");
     if (versionElement) {
       versionElement.textContent = APP_VERSION;
@@ -287,14 +340,36 @@ export class PdfReaderUi {
         })
         .catch(() => {});
     }
+
+    this.wireCoreEvents();
+    this.wireSidebarEvents();
+    this.wireTabBarEvents();
+    this.wireSettingsEvents();
+    this.wirePasswordEvents();
+    this.wireUpdaterEvents();
+    this.renderTabs();
+    this.renderRecentMenu();
+    this.applyReadingFilter(this.readingFilter, false);
+    this.syncRenderModeSettings();
+    this.setupDefaultPdfAssociation();
+    this.setupSessionRestoreSettings();
+    this.updateControls();
+  }
+
+  private wireCoreEvents(): void {
     this.openButton.addEventListener("click", () => void this.openPicker());
+    this.optional<HTMLButtonElement>("#empty-open-button")?.addEventListener("click", () => void this.openPicker());
     this.closeButton.addEventListener("click", () => void this.close());
     this.newTabButton?.addEventListener("click", () => void this.openPicker());
     this.zoomInButton?.addEventListener("click", () => this.changeZoom(0.1));
     this.zoomOutButton?.addEventListener("click", () => this.changeZoom(-0.1));
+    this.zoomLevel?.addEventListener("click", () => this.resetZoom());
     this.rotateLeftButton?.addEventListener("click", () => this.rotateCurrentView(-90));
     this.rotateRightButton?.addEventListener("click", () => this.rotateCurrentView(90));
     this.printButton?.addEventListener("click", () => this.openPrintDialog());
+    this.readingFilterToggle?.addEventListener("click", () => this.cycleReadingFilter());
+    this.findToggleButton?.addEventListener("click", () => this.toggleFindBar());
+
     this.menuButton?.addEventListener("click", () => this.setMenuOpen(this.menuPanel?.hidden ?? true));
     this.recentMenuWrap?.addEventListener("pointerenter", () => this.setRecentMenuOpen(true));
     this.recentMenuWrap?.addEventListener("pointerleave", () => this.setRecentMenuOpen(false));
@@ -314,6 +389,7 @@ export class PdfReaderUi {
     this.optional<HTMLButtonElement>("#clear-recent")?.addEventListener("click", () => this.clearRecentPaths());
     this.optional<HTMLButtonElement>("#menu-open")?.addEventListener("click", () => { this.setMenuOpen(false); void this.openPicker(); });
     this.optional<HTMLButtonElement>("#menu-new")?.addEventListener("click", () => { this.setMenuOpen(false); void this.openPicker(); });
+    this.optional<HTMLButtonElement>("#menu-toggle-sidebar")?.addEventListener("click", () => { this.setMenuOpen(false); this.toggleSidebar(); });
     this.optional<HTMLButtonElement>("#menu-zoom-in")?.addEventListener("click", () => { this.setMenuOpen(false); this.changeZoom(0.1); });
     this.optional<HTMLButtonElement>("#menu-zoom-out")?.addEventListener("click", () => { this.setMenuOpen(false); this.changeZoom(-0.1); });
     this.optional<HTMLButtonElement>("#menu-rotate-left")?.addEventListener("click", () => { this.setMenuOpen(false); this.rotateCurrentView(-90); });
@@ -328,20 +404,7 @@ export class PdfReaderUi {
     this.optional<HTMLButtonElement>("#menu-settings")?.addEventListener("click", () => { this.setMenuOpen(false); this.showDialog("#settings-dialog"); });
     this.optional<HTMLButtonElement>("#menu-about")?.addEventListener("click", () => { this.setMenuOpen(false); this.showDialog("#about-dialog"); });
     this.optional<HTMLButtonElement>("#menu-help")?.addEventListener("click", () => { this.setMenuOpen(false); this.showDialog("#help-dialog"); });
-    this.renderTabs();
-    this.renderRecentMenu();
-    this.syncRenderModeSettings();
-    const qualityToggle = this.optional<HTMLInputElement>("#high-quality-rendering");
-    if (qualityToggle) {
-      qualityToggle.checked = this.highQualityRendering;
-      qualityToggle.addEventListener("change", () => this.setHighQualityRendering(qualityToggle.checked));
-    }
-    this.appDocument().querySelectorAll<HTMLInputElement>('input[name="render-mode"]').forEach((radio) => {
-      radio.checked = radio.value === this.renderMode;
-      radio.addEventListener("change", () => {
-        if (radio.checked) this.setRenderMode(radio.value);
-      });
-    });
+
     this.appDocument().querySelectorAll<HTMLInputElement>('input[name="print-scope"]').forEach((radio) => {
       radio.addEventListener("change", () => {
         this.updatePrintScopeControls();
@@ -366,18 +429,41 @@ export class PdfReaderUi {
     });
     this.appDocument().querySelectorAll<HTMLDialogElement>(".app-dialog").forEach((dialog) => {
       dialog.addEventListener("click", (event) => {
-        if (event.target === dialog) this.closeDialog(dialog);
+        if (event.target === dialog && dialog.id !== "password-dialog") this.closeDialog(dialog);
       });
     });
+    if (this.bridge.isDesktop) {
+      this.appDocument().querySelectorAll<HTMLAnchorElement>(".about-link, .license-link").forEach((anchor) => {
+        anchor.addEventListener("click", (event) => {
+          const href = anchor.getAttribute("href");
+          if (!href) return;
+          event.preventDefault();
+          void this.bridge.invoke("open_external_url", { url: href }).catch(() => undefined);
+        });
+      });
+    }
     this.appDocument().addEventListener("pointerdown", (event) => {
       const target = event.target;
       if (this.menuPanel && this.menuButton && target instanceof Node
-        && !this.menuPanel.contains(target) && !this.menuButton.contains(target)) this.setMenuOpen(false);
+        && !this.menuPanel.contains(target) && !this.menuButton.contains(target)) {
+        this.setMenuOpen(false);
+      }
+      if (this.tabSwitcherMenu && this.tabSwitcherButton && target instanceof Node
+        && !this.tabSwitcherMenu.contains(target) && !this.tabSwitcherButton.contains(target)) {
+        this.setTabSwitcherOpen(false);
+      }
     });
     this.appDocument().addEventListener("keydown", (event) => this.handleKeyboardShortcuts(event as KeyboardEvent));
     this.previousButton.addEventListener("click", () => this.navigateToPage(this.pageIndex - 1));
     this.nextButton.addEventListener("click", () => this.navigateToPage(this.pageIndex + 1));
     this.viewer.addEventListener("scroll", () => this.scheduleViewportPageRender());
+    this.viewer.addEventListener("wheel", (event) => {
+      const we = event as WheelEvent;
+      if (we.ctrlKey && this.current) {
+        we.preventDefault();
+        this.changeZoom(we.deltaY < 0 ? 0.1 : -0.1);
+      }
+    }, { passive: false });
     this.pageNumber.addEventListener("keydown", (event) => {
       if (event.key === "Enter") { event.preventDefault(); this.jumpToEnteredPage(); }
     });
@@ -386,15 +472,49 @@ export class PdfReaderUi {
     this.bookmarkButton.addEventListener("click", () => void this.toggleBookmark());
     this.bookmarksToggle.addEventListener("click", () => this.toggleBookmarksPanel());
     this.required<HTMLButtonElement>("#bookmarks-panel-close").addEventListener("click", () => this.setBookmarksPanel(false));
-    this.required<HTMLButtonElement>("#search-panel-close").addEventListener("click", () => { this.searchPanel.hidden = true; });
-    this.searchForm.addEventListener("submit", (event) => { event.preventDefault(); this.startSearch(true); });
+
+    // Floating Find Bar
+    this.required<HTMLButtonElement>("#search-panel-close").addEventListener("click", () => this.closeFindBar());
+    this.searchForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      if (this.searchInput.value.trim() === this.activeSearchQuery && this.searchMatches.length > 0) {
+        if (!this.activeSearchMatchFocused && this.activeSearchMatchIndex >= 0) {
+          this.focusSearchMatch(this.activeSearchMatchIndex);
+        } else {
+          this.stepSearchMatch(1);
+        }
+      } else {
+        this.startSearch(true);
+      }
+    });
+    this.searchInput.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        this.closeFindBar();
+      } else if (event.key === "Enter" && event.shiftKey && this.searchMatches.length > 0) {
+        event.preventDefault();
+        this.stepSearchMatch(-1);
+      }
+    });
     this.searchInput.addEventListener("input", () => this.startSearch(false));
     this.searchMatchCase.addEventListener("change", () => this.startSearch(true));
     this.searchWholeWord.addEventListener("change", () => this.startSearch(true));
-    this.setupDefaultPdfAssociation();
-    this.setupSessionRestoreSettings();
+    this.searchPrevButton?.addEventListener("click", () => this.stepSearchMatch(-1));
+    this.searchNextButton?.addEventListener("click", () => this.stepSearchMatch(1));
+    this.searchListToggle?.addEventListener("click", () => {
+      const show = this.searchResults.hidden;
+      this.searchResults.hidden = !show;
+      this.searchListToggle?.setAttribute("aria-expanded", String(show));
+    });
+
+    // Context menu & text selection
     this.appDocument().addEventListener("pointerdown", () => this.hideTabContextMenu());
-    this.appDocument().addEventListener("keydown", (e) => { if ((e as KeyboardEvent).key === "Escape") this.hideTabContextMenu(); }, true);
+    this.appDocument().addEventListener("keydown", (e) => {
+      if ((e as KeyboardEvent).key === "Escape") {
+        this.hideTabContextMenu();
+        this.setTabSwitcherOpen(false);
+      }
+    }, true);
     this.tabContextMenu?.addEventListener("click", (e) => {
       const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-action]");
       if (!btn || !this.tabContextMenu?.dataset.tabId) return;
@@ -408,18 +528,438 @@ export class PdfReaderUi {
     this.appDocument().addEventListener("pointerup", () => this.updateSelectionOverlay());
     this.viewer.addEventListener("scroll", () => this.scheduleSelectionOverlayUpdate(), { passive: true });
     this.appDocument().defaultView?.addEventListener("resize", () => {
-      this.syncTextLayerScales();
+      this.syncOverlayLayerLayouts();
       this.scheduleSelectionOverlayUpdate();
+      this.updateTabOverflowButtons();
     });
-    this.updateControls();
+  }
+
+  private wireSidebarEvents(): void {
+    this.sidebarToggle?.addEventListener("click", () => this.toggleSidebar());
+    this.optional<HTMLButtonElement>("#sidebar-close")?.addEventListener("click", () => this.setSidebarOpen(false));
+    this.appDocument().querySelectorAll<HTMLButtonElement>("[data-sidebar-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.dataset.sidebarTab as SidebarTab | undefined;
+        if (tab) this.selectSidebarTab(tab);
+      });
+    });
+  }
+
+  private wireTabBarEvents(): void {
+    this.tabScrollLeft?.addEventListener("click", () => {
+      this.tabStrip?.scrollBy({ left: -240, behavior: "smooth" });
+    });
+    this.tabScrollRight?.addEventListener("click", () => {
+      this.tabStrip?.scrollBy({ left: 240, behavior: "smooth" });
+    });
+    this.tabStrip?.addEventListener("scroll", () => this.updateTabOverflowButtons(), { passive: true });
+    this.tabStrip?.addEventListener("wheel", (e) => {
+      const we = e as WheelEvent;
+      if (Math.abs(we.deltaY) > Math.abs(we.deltaX) && this.tabStrip) {
+        this.tabStrip.scrollLeft += we.deltaY;
+      }
+    }, { passive: true });
+    this.tabSwitcherButton?.addEventListener("click", () => {
+      this.setTabSwitcherOpen(this.tabSwitcherMenu?.hidden ?? true);
+    });
+    this.tabSwitcherFilter?.addEventListener("input", () => this.renderTabSwitcherList());
+  }
+
+  private wireSettingsEvents(): void {
+    const qualityToggle = this.optional<HTMLInputElement>("#high-quality-rendering");
+    if (qualityToggle) {
+      qualityToggle.checked = this.highQualityRendering;
+      qualityToggle.addEventListener("change", () => this.setHighQualityRendering(qualityToggle.checked));
+    }
+    this.appDocument().querySelectorAll<HTMLInputElement>('input[name="render-mode"]').forEach((radio) => {
+      radio.checked = radio.value === this.renderMode;
+      radio.addEventListener("change", () => {
+        if (radio.checked) this.setRenderMode(radio.value);
+      });
+    });
+    this.appDocument().querySelectorAll<HTMLInputElement>('input[name="reading-filter"]').forEach((radio) => {
+      radio.checked = radio.value === this.readingFilter;
+      radio.addEventListener("change", () => {
+        if (radio.checked) this.applyReadingFilter(radio.value as ReadingFilter, true);
+      });
+    });
+    this.appDocument().querySelectorAll<HTMLButtonElement>("[data-settings-pane]").forEach((navBtn) => {
+      navBtn.addEventListener("click", () => {
+        const target = navBtn.dataset.settingsPane;
+        if (!target) return;
+        this.appDocument().querySelectorAll<HTMLButtonElement>("[data-settings-pane]").forEach((b) => {
+          b.setAttribute("aria-selected", String(b === navBtn));
+        });
+        this.appDocument().querySelectorAll<HTMLElement>(".settings-pane").forEach((pane) => {
+          pane.hidden = pane.id !== `settings-pane-${target}`;
+        });
+      });
+    });
+    if (!this.bridge.isDesktop) {
+      const winNav = this.optional<HTMLElement>("#settings-nav-windows");
+      if (winNav) winNav.hidden = true;
+    }
+  }
+
+  private wirePasswordEvents(): void {
+    const dialog = this.optional<HTMLDialogElement>("#password-dialog");
+    const form = this.optional<HTMLFormElement>("#password-form");
+    const input = this.optional<HTMLInputElement>("#pdf-password-input");
+    const toggle = this.optional<HTMLButtonElement>("#pdf-password-toggle");
+    const cancel = () => this.cancelPasswordPrompt();
+
+    dialog?.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      cancel();
+    });
+    this.optional<HTMLButtonElement>("#password-cancel")?.addEventListener("click", cancel);
+    this.optional<HTMLButtonElement>("#password-cancel-x")?.addEventListener("click", cancel);
+    toggle?.addEventListener("click", () => {
+      if (!input) return;
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      toggle.textContent = showing ? "Show" : "Hide";
+      toggle.setAttribute("aria-pressed", String(!showing));
+    });
+    form?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const tabId = this.pendingPasswordTabId;
+      const password = input?.value ?? "";
+      if (!tabId || !password) return;
+      const tab = this.tabs.find((t) => t.id === tabId);
+      if (!tab) {
+        this.closeDialog(this.optional<HTMLDialogElement>("#password-dialog"));
+        return;
+      }
+      tab.password = password;
+      this.closeDialog(this.optional<HTMLDialogElement>("#password-dialog"));
+      void this.activateTab(tab.id, true);
+    });
+  }
+
+  private wireUpdaterEvents(): void {
+    const autoToggle = this.optional<HTMLInputElement>("#auto-update-toggle");
+    if (autoToggle) {
+      autoToggle.checked = this.autoUpdateEnabled;
+      autoToggle.addEventListener("change", () => {
+        this.autoUpdateEnabled = autoToggle.checked;
+        try { this.safeStorage()?.setItem(AUTO_UPDATE_CHECK_KEY, String(autoToggle.checked)); } catch { /* ignore */ }
+      });
+    }
+    this.optional<HTMLButtonElement>("#menu-check-updates")?.addEventListener("click", () => {
+      this.setMenuOpen(false);
+      void this.checkForUpdates(true);
+    });
+    this.optional<HTMLButtonElement>("#about-check-updates")?.addEventListener("click", () => {
+      this.closeDialog(this.optional<HTMLDialogElement>("#about-dialog"));
+      void this.checkForUpdates(true);
+    });
+    this.optional<HTMLButtonElement>("#settings-check-updates")?.addEventListener("click", () => {
+      void this.checkForUpdates(true);
+    });
+    this.optional<HTMLButtonElement>("#update-skip")?.addEventListener("click", () => {
+      if (this.latestUpdateInfo?.latest_version) {
+        try { this.safeStorage()?.setItem(SKIPPED_UPDATE_VERSION_KEY, this.latestUpdateInfo.latest_version); } catch { /* ignore */ }
+      }
+      this.closeDialog(this.optional<HTMLDialogElement>("#update-dialog"));
+    });
+    this.optional<HTMLButtonElement>("#update-open-release")?.addEventListener("click", () => {
+      const url = this.latestUpdateInfo?.release_url;
+      if (url) void this.bridge.invoke("open_external_url", { url }).catch(() => undefined);
+    });
+    this.optional<HTMLButtonElement>("#update-install")?.addEventListener("click", () => {
+      void this.downloadAndInstallUpdate();
+    });
+
+    if (this.bridge.isDesktop && this.autoUpdateEnabled) {
+      this.appDocument().defaultView?.setTimeout(() => {
+        void this.checkForUpdates(false);
+      }, 3_000);
+    }
   }
 
   private optional<T extends HTMLElement = HTMLElement>(selector: string): T | null {
     return this.root.querySelector<T>(selector);
   }
 
-  private appDocument(): Document { return this.bootstrapImage.ownerDocument; }
+  private required<T extends HTMLElement>(selector: string): T {
+    const element = this.root.querySelector<T>(selector);
+    if (!element) throw new Error(`Missing UI element ${selector}`);
+    return element;
+  }
 
+  private appDocument(): Document {
+    return this.bootstrapImage.ownerDocument;
+  }
+
+  private safeStorage(): Storage | undefined {
+    try { return this.appDocument().defaultView?.localStorage; } catch { return undefined; }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Reading Page Filter (Normal / Dark / Sepia)
+  // ---------------------------------------------------------------------------
+  private cycleReadingFilter(): void {
+    const order: ReadingFilter[] = ["normal", "dark", "sepia"];
+    const next = order[(order.indexOf(this.readingFilter) + 1) % order.length] ?? "normal";
+    this.applyReadingFilter(next, true);
+  }
+
+  private applyReadingFilter(filter: ReadingFilter, persist: boolean): void {
+    this.readingFilter = filter;
+    this.appDocument().documentElement.dataset.readingFilter = filter;
+    if (persist) {
+      try { this.safeStorage()?.setItem(READING_FILTER_KEY, filter); } catch { /* ignore */ }
+    }
+    const labels: Record<ReadingFilter, string> = {
+      normal: "Normal",
+      dark: "Dark page",
+      sepia: "Warm sepia",
+    };
+    if (this.readingFilterToggle) {
+      this.readingFilterToggle.dataset.filter = filter;
+      this.readingFilterToggle.setAttribute("aria-label", `Reading page filter: ${labels[filter]}`);
+      this.readingFilterToggle.title = `Page filter: ${labels[filter]} (click to cycle)`;
+    }
+    if (this.readingFilterBadge) {
+      this.readingFilterBadge.hidden = filter === "normal";
+      this.readingFilterBadge.textContent = filter === "dark" ? "Night page" : filter === "sepia" ? "Warm sepia" : "";
+    }
+    this.appDocument().querySelectorAll<HTMLInputElement>('input[name="reading-filter"]').forEach((radio) => {
+      radio.checked = radio.value === filter;
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sidebar (Thumbnails, Outline / TOC, Bookmarks)
+  // ---------------------------------------------------------------------------
+  private toggleSidebar(): void {
+    if (!this.navSidebar || !this.current) return;
+    this.setSidebarOpen(this.navSidebar.hidden);
+  }
+
+  private setSidebarOpen(open: boolean): void {
+    if (!this.navSidebar) return;
+    const shouldOpen = open && Boolean(this.current);
+    this.navSidebar.hidden = !shouldOpen;
+    this.sidebarToggle?.setAttribute("aria-expanded", String(shouldOpen));
+    if (shouldOpen) {
+      this.selectSidebarTab(this.activeSidebarTab);
+    } else {
+      this.bookmarksToggle.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  private selectSidebarTab(tab: SidebarTab): void {
+    this.activeSidebarTab = tab;
+    this.appDocument().querySelectorAll<HTMLButtonElement>("[data-sidebar-tab]").forEach((btn) => {
+      btn.setAttribute("aria-selected", String(btn.dataset.sidebarTab === tab));
+    });
+    const thumbPane = this.optional("#thumbnails-pane");
+    const outlinePane = this.optional("#outline-pane");
+    if (thumbPane) thumbPane.hidden = tab !== "thumbnails";
+    if (outlinePane) outlinePane.hidden = tab !== "outline";
+    this.bookmarksPanel.hidden = tab !== "bookmarks";
+    this.bookmarksToggle.setAttribute("aria-expanded", String(!this.navSidebar?.hidden && tab === "bookmarks"));
+
+    if (tab === "thumbnails" && this.current) {
+      this.populateThumbnails(this.current);
+    } else if (tab === "outline" && this.current) {
+      void this.loadOutline(this.current);
+    } else if (tab === "bookmarks") {
+      this.renderBookmarks();
+    }
+  }
+
+  private clearThumbnails(): void {
+    this.thumbnailObserver?.disconnect();
+    this.thumbnailObserver = undefined;
+    this.thumbnailQueue.length = 0;
+    this.thumbnailRendering = false;
+    const revoke = this.bridge.revokeObjectURL ?? URL.revokeObjectURL.bind(URL);
+    for (const url of this.thumbnailUrls.values()) revoke(url);
+    this.thumbnailUrls.clear();
+    this.thumbnailList?.replaceChildren();
+  }
+
+  private populateThumbnails(doc: OpenPdfResult): void {
+    if (!this.thumbnailList) return;
+    if (this.thumbnailList.children.length === doc.page_count) {
+      this.highlightActiveThumbnail();
+      return;
+    }
+    this.clearThumbnails();
+    const documentObj = this.appDocument();
+    const ratio = `${doc.page_width_points} / ${doc.page_height_points}`;
+    for (let i = 0; i < doc.page_count; i++) {
+      const card = documentObj.createElement("button");
+      card.type = "button";
+      card.className = "thumbnail-card";
+      card.dataset.thumbPage = String(i);
+      const frame = documentObj.createElement("div");
+      frame.className = "thumbnail-frame";
+      frame.style.aspectRatio = ratio;
+      const placeholder = documentObj.createElement("div");
+      placeholder.className = "thumbnail-placeholder";
+      frame.append(placeholder);
+      const label = documentObj.createElement("span");
+      label.className = "thumbnail-label";
+      label.textContent = String(i + 1);
+      card.append(frame, label);
+      card.addEventListener("click", () => this.navigateToPage(i));
+      this.thumbnailList.append(card);
+    }
+    this.highlightActiveThumbnail();
+
+    if (typeof IntersectionObserver !== "undefined") {
+      this.thumbnailObserver = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const idx = Number((entry.target as HTMLElement).dataset.thumbPage);
+            if (Number.isInteger(idx)) this.enqueueThumbnail(idx);
+          }
+        },
+        { root: this.thumbnailList.parentElement, rootMargin: "240px 0px" },
+      );
+      this.thumbnailList.querySelectorAll<HTMLElement>(".thumbnail-card").forEach((el) => {
+        this.thumbnailObserver?.observe(el);
+      });
+    } else {
+      for (let i = 0; i < Math.min(doc.page_count, 8); i++) this.enqueueThumbnail(i);
+    }
+  }
+
+  private highlightActiveThumbnail(): void {
+    if (!this.thumbnailList) return;
+    this.thumbnailList.querySelectorAll<HTMLElement>(".thumbnail-card").forEach((card) => {
+      const isCurrent = Number(card.dataset.thumbPage) === this.pageIndex;
+      if (isCurrent) card.setAttribute("aria-current", "page");
+      else card.removeAttribute("aria-current");
+    });
+  }
+
+  private enqueueThumbnail(pageIndex: number): void {
+    if (this.thumbnailUrls.has(pageIndex) || this.thumbnailQueue.includes(pageIndex)) return;
+    this.thumbnailQueue.push(pageIndex);
+    if (!this.thumbnailRendering) void this.drainThumbnailQueue();
+  }
+
+  private async drainThumbnailQueue(): Promise<void> {
+    if (this.thumbnailRendering) return;
+    this.thumbnailRendering = true;
+    try {
+      while (this.thumbnailQueue.length > 0) {
+        const doc = this.current;
+        if (!doc || this.navSidebar?.hidden || this.activeSidebarTab !== "thumbnails") break;
+        const pageIndex = this.thumbnailQueue.shift()!;
+        if (this.thumbnailUrls.has(pageIndex)) continue;
+        const generationToken = this.generationToken;
+        try {
+          const [width, height] = targetDimensions(170, doc.page_width_points, doc.page_height_points);
+          const buffer = await this.bridge.invoke<ArrayBuffer>("render_page", {
+            requestToken: crypto.randomUUID(),
+            documentId: doc.document_id,
+            generation: doc.generation,
+            pageIndex,
+            width,
+            height,
+            zoom: 1,
+          });
+          if (generationToken !== this.generationToken || this.current?.document_id !== doc.document_id) break;
+          const parsed = parseRenderResponse(buffer, {
+            documentId: doc.document_id,
+            generation: doc.generation,
+            pageIndex,
+            tabId: uuidBytes(doc.document_id),
+          });
+          const blob = new Blob([parsed.png.slice().buffer as ArrayBuffer], { type: "image/png" });
+          const url = (this.bridge.createObjectURL ?? URL.createObjectURL.bind(URL))(blob);
+          this.evictOldestThumbnails();
+          this.thumbnailUrls.set(pageIndex, url);
+          const card = this.thumbnailList?.querySelector<HTMLElement>(`[data-thumb-page="${pageIndex}"]`);
+          const frame = card?.querySelector<HTMLElement>(".thumbnail-frame");
+          if (frame) {
+            const img = this.appDocument().createElement("img");
+            img.src = url;
+            img.alt = `Thumbnail page ${pageIndex + 1}`;
+            frame.replaceChildren(img);
+          }
+        } catch {
+          // Thumbnail failure is non-fatal.
+        }
+      }
+    } finally {
+      this.thumbnailRendering = false;
+    }
+  }
+
+  private evictOldestThumbnails(): void {
+    const revoke = this.bridge.revokeObjectURL ?? URL.revokeObjectURL.bind(URL);
+    while (this.thumbnailUrls.size >= THUMBNAIL_CACHE_MAX) {
+      const oldest = this.thumbnailUrls.keys().next().value;
+      if (oldest === undefined) break;
+      const url = this.thumbnailUrls.get(oldest)!;
+      this.thumbnailUrls.delete(oldest);
+      revoke(url);
+      const frame = this.thumbnailList?.querySelector<HTMLElement>(`[data-thumb-page="${oldest}"] .thumbnail-frame`);
+      if (frame) {
+        const placeholder = this.appDocument().createElement("div");
+        placeholder.className = "thumbnail-placeholder";
+        frame.replaceChildren(placeholder);
+      }
+    }
+  }
+
+  private async loadOutline(doc: OpenPdfResult): Promise<void> {
+    if (!this.outlineList || this.outlineLoaded) return;
+    this.outlineLoaded = true;
+    try {
+      const buffer = await this.bridge.invoke<ArrayBuffer>("get_outline", {
+        documentId: doc.document_id,
+        generation: doc.generation,
+      });
+      if (this.current?.document_id !== doc.document_id || this.current.generation !== doc.generation) return;
+      this.outlineItems = parseOutlineBuffer(buffer);
+      this.renderOutline();
+    } catch {
+      this.outlineItems = [];
+      this.renderOutline();
+    }
+  }
+
+  private renderOutline(): void {
+    if (!this.outlineList) return;
+    this.outlineList.replaceChildren();
+    if (this.outlineEmpty) this.outlineEmpty.hidden = this.outlineItems.length > 0;
+    const documentObj = this.appDocument();
+    for (const item of this.outlineItems) {
+      const li = documentObj.createElement("li");
+      const btn = documentObj.createElement("button");
+      btn.type = "button";
+      btn.className = "outline-item-btn";
+      btn.style.paddingLeft = `${8 + Math.min(item.depth, 6) * 14}px`;
+      btn.disabled = item.pageIndex === null;
+      const title = documentObj.createElement("span");
+      title.className = "outline-title";
+      title.textContent = item.title;
+      btn.append(title);
+      if (item.pageIndex !== null) {
+        const pg = documentObj.createElement("span");
+        pg.className = "outline-page";
+        pg.textContent = String(item.pageIndex + 1);
+        btn.append(pg);
+        const dest = item.pageIndex;
+        btn.addEventListener("click", () => this.navigateToPage(dest));
+      }
+      li.append(btn);
+      this.outlineList.append(li);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tabs, Overflow Scroll & All-Tabs Switcher
+  // ---------------------------------------------------------------------------
   private renderTabs(): void {
     if (!this.tabStrip) return;
     this.tabStrip.querySelectorAll(".tab-item").forEach((item) => item.remove());
@@ -458,7 +998,6 @@ export class PdfReaderUi {
         void this.closeTabById(tab.id);
       });
 
-      // Drag to reorder
       item.addEventListener("dragstart", (e) => {
         const de = e as DragEvent;
         this.tabDragState = { tabId: tab.id, originIndex: this.tabs.indexOf(tab), startX: de.clientX, currentIndex: this.tabs.indexOf(tab) };
@@ -477,8 +1016,6 @@ export class PdfReaderUi {
         this.renderTabs();
         this.persistSession();
       });
-
-      // Right-click context menu
       item.addEventListener("contextmenu", (e) => {
         e.preventDefault();
         this.showTabContextMenu(tab.id, (e as MouseEvent).clientX, (e as MouseEvent).clientY);
@@ -486,13 +1023,83 @@ export class PdfReaderUi {
 
       item.append(select, close);
       this.tabStrip.insertBefore(item, this.newTabButton);
+      if (active && typeof item.scrollIntoView === "function") {
+        item.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+      }
+    }
+    if (this.tabCountBadge) this.tabCountBadge.textContent = String(this.tabs.length);
+    if (this.tabSwitcherButton) this.tabSwitcherButton.hidden = this.tabs.length <= 1;
+    this.updateTabOverflowButtons();
+    if (this.tabSwitcherMenu && !this.tabSwitcherMenu.hidden) this.renderTabSwitcherList();
+  }
+
+  private updateTabOverflowButtons(): void {
+    if (!this.tabStrip || !this.tabScrollLeft || !this.tabScrollRight) return;
+    const overflowing = this.tabStrip.scrollWidth > this.tabStrip.clientWidth + 4;
+    this.tabScrollLeft.hidden = !overflowing;
+    this.tabScrollRight.hidden = !overflowing;
+    if (overflowing) {
+      this.tabScrollLeft.disabled = this.tabStrip.scrollLeft <= 1;
+      this.tabScrollRight.disabled = this.tabStrip.scrollLeft + this.tabStrip.clientWidth >= this.tabStrip.scrollWidth - 2;
+    }
+  }
+
+  private setTabSwitcherOpen(open: boolean): void {
+    if (!this.tabSwitcherMenu) return;
+    this.tabSwitcherMenu.hidden = !open;
+    this.tabSwitcherButton?.setAttribute("aria-expanded", String(open));
+    if (open) {
+      if (this.tabSwitcherFilter) this.tabSwitcherFilter.value = "";
+      this.renderTabSwitcherList();
+      this.tabSwitcherFilter?.focus();
+    }
+  }
+
+  private renderTabSwitcherList(): void {
+    if (!this.tabSwitcherList) return;
+    const filter = (this.tabSwitcherFilter?.value ?? "").trim().toLowerCase();
+    this.tabSwitcherList.replaceChildren();
+    const doc = this.appDocument();
+    const filtered = this.tabs.filter((t) =>
+      !filter || t.name.toLowerCase().includes(filter) || t.path.toLowerCase().includes(filter),
+    );
+    if (filtered.length === 0) {
+      const empty = doc.createElement("p");
+      empty.className = "recent-empty";
+      empty.textContent = "No matching tabs";
+      this.tabSwitcherList.append(empty);
+      return;
+    }
+    for (const tab of filtered) {
+      const row = doc.createElement("div");
+      row.className = "tab-switcher-row";
+      if (tab.id === this.activeTabId) row.classList.add("active");
+      const openBtn = doc.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "tab-switcher-open";
+      openBtn.textContent = tab.name;
+      openBtn.title = tab.path;
+      openBtn.addEventListener("click", () => {
+        this.setTabSwitcherOpen(false);
+        void this.activateTab(tab.id);
+      });
+      const closeBtn = doc.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "document-tab-close";
+      closeBtn.textContent = "×";
+      closeBtn.setAttribute("aria-label", `Close ${tab.name}`);
+      closeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void this.closeTabById(tab.id);
+      });
+      row.append(openBtn, closeBtn);
+      this.tabSwitcherList.append(row);
     }
   }
 
   private async closeTabById(tabId: string): Promise<void> {
     const index = this.tabs.findIndex((tab) => tab.id === tabId);
     if (index < 0) return;
-    // Track for "restore recently closed"
     const closingPath = this.tabs[index]!.path;
     if (tabId === this.activeTabId) {
       await this.close();
@@ -525,7 +1132,7 @@ export class PdfReaderUi {
         activeTabPath: this.tabs.find((t) => t.id === this.activeTabId)?.path,
       };
       storage.setItem(SESSION_TABS_KEY, JSON.stringify(session));
-    } catch { /* Session persist is best-effort. */ }
+    } catch { /* best-effort */ }
   }
 
   async restoreSession(): Promise<void> {
@@ -561,7 +1168,8 @@ export class PdfReaderUi {
       this.sessionRestoreEnabled = toggle.checked;
       try {
         this.safeStorage()?.setItem(SESSION_RESTORE_KEY, String(toggle.checked));
-      } catch { /* Preference stored for this session. */ }
+        if (!toggle.checked) this.safeStorage()?.removeItem(SESSION_TABS_KEY);
+      } catch { /* ignore */ }
       if (toggle.checked) this.persistSession();
     });
   }
@@ -569,39 +1177,61 @@ export class PdfReaderUi {
   private recordRecentPath(path: string): void {
     this.recentPaths = [path, ...this.recentPaths.filter((item) => normalizeLocalPath(item) !== normalizeLocalPath(path))]
       .slice(0, MAX_RECENT_FILES);
-    try { this.appDocument().defaultView?.localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(this.recentPaths)); } catch { /* Recent files remain available for this session. */ }
+    try { this.appDocument().defaultView?.localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(this.recentPaths)); } catch { /* ignore */ }
     this.renderRecentMenu();
   }
 
   private clearRecentPaths(): void {
     this.recentPaths = [];
-    try { this.appDocument().defaultView?.localStorage.removeItem(RECENT_STORAGE_KEY); } catch { /* Recent files remain cleared for this session. */ }
+    try { this.appDocument().defaultView?.localStorage.removeItem(RECENT_STORAGE_KEY); } catch { /* ignore */ }
     this.renderRecentMenu();
     this.setRecentMenuOpen(true);
   }
 
   private renderRecentMenu(): void {
-    if (!this.recentList) return;
-    this.recentList.replaceChildren();
-    if (this.recentPaths.length === 0) {
-      const empty = this.appDocument().createElement("p");
-      empty.className = "recent-empty";
-      empty.textContent = "No recent PDFs";
-      this.recentList.append(empty);
-      return;
+    if (this.recentList) {
+      this.recentList.replaceChildren();
+      if (this.recentPaths.length === 0) {
+        const empty = this.appDocument().createElement("p");
+        empty.className = "recent-empty";
+        empty.textContent = "No recent PDFs";
+        this.recentList.append(empty);
+      } else {
+        for (const path of this.recentPaths) {
+          const button = this.appDocument().createElement("button");
+          button.type = "button";
+          button.className = "menu-item recent-item";
+          button.setAttribute("role", "menuitem");
+          button.title = path;
+          button.textContent = path.split(/[\\/]/).at(-1) ?? path;
+          button.addEventListener("click", () => {
+            this.setMenuOpen(false);
+            void this.open(path);
+          });
+          this.recentList.append(button);
+        }
+      }
     }
-    for (const path of this.recentPaths) {
-      const button = this.appDocument().createElement("button");
-      button.type = "button";
-      button.className = "menu-item recent-item";
-      button.setAttribute("role", "menuitem");
-      button.title = path;
-      button.textContent = path.split(/[\\/]/).at(-1) ?? path;
-      button.addEventListener("click", () => {
-        this.setMenuOpen(false);
-        void this.open(path);
-      });
-      this.recentList.append(button);
+
+    const emptyWrap = this.optional("#empty-recent-wrap");
+    const emptyList = this.optional("#empty-recent-list");
+    if (emptyWrap && emptyList) {
+      emptyList.replaceChildren();
+      emptyWrap.hidden = this.recentPaths.length === 0;
+      for (const path of this.recentPaths.slice(0, 5)) {
+        const btn = this.appDocument().createElement("button");
+        btn.type = "button";
+        btn.className = "empty-recent-btn";
+        btn.title = path;
+        const label = this.appDocument().createElement("span");
+        label.textContent = path.split(/[\\/]/).at(-1) ?? path;
+        const arrow = this.appDocument().createElement("span");
+        arrow.textContent = "→";
+        arrow.setAttribute("aria-hidden", "true");
+        btn.append(label, arrow);
+        btn.addEventListener("click", () => void this.open(path));
+        emptyList.append(btn);
+      }
     }
   }
 
@@ -624,14 +1254,12 @@ export class PdfReaderUi {
     const index = this.tabs.findIndex((t) => t.id === tabId);
     if (index < 0) return;
     menu.dataset.tabId = tabId;
-    // Populate dynamic items
     const closeLeft = menu.querySelector<HTMLButtonElement>("[data-action='close-left']");
     const closeRight = menu.querySelector<HTMLButtonElement>("[data-action='close-right']");
     const restoreTab = menu.querySelector<HTMLButtonElement>("[data-action='restore-tab']");
     if (closeLeft) closeLeft.disabled = index === 0;
     if (closeRight) closeRight.disabled = index === this.tabs.length - 1;
     if (restoreTab) restoreTab.disabled = this.closedTabPaths.length === 0;
-    // Position
     const vw = this.appDocument().documentElement.clientWidth;
     const vh = this.appDocument().documentElement.clientHeight;
     menu.hidden = false;
@@ -713,10 +1341,9 @@ export class PdfReaderUi {
     if (startupPrompt) {
       try { startupPrompt.checked = storage?.getItem(DEFAULT_PDF_STARTUP_PROMPT_KEY) === "true"; } catch { startupPrompt.checked = false; }
       startupPrompt.addEventListener("change", () => {
-        try { storage?.setItem(DEFAULT_PDF_STARTUP_PROMPT_KEY, String(startupPrompt.checked)); } catch { /* The current choice still works for this session. */ }
+        try { storage?.setItem(DEFAULT_PDF_STARTUP_PROMPT_KEY, String(startupPrompt.checked)); } catch { /* ignore */ }
       });
     }
-
     this.optional<HTMLButtonElement>("#open-default-app-settings")?.addEventListener("click", () => {
       void this.openDefaultPdfSettings("#default-app-error");
     });
@@ -729,19 +1356,14 @@ export class PdfReaderUi {
     this.optional<HTMLInputElement>("#default-pdf-dont-ask")?.addEventListener("change", (event) => {
       if (!(event.currentTarget as HTMLInputElement).checked) return;
       if (startupPrompt) startupPrompt.checked = false;
-      try { storage?.setItem(DEFAULT_PDF_STARTUP_PROMPT_KEY, "false"); } catch { /* The prompt can still be dismissed. */ }
+      try { storage?.setItem(DEFAULT_PDF_STARTUP_PROMPT_KEY, "false"); } catch { /* ignore */ }
     });
-
     let firstRun = true;
-    try { firstRun = storage?.getItem(DEFAULT_PDF_FIRST_RUN_SEEN_KEY) !== "true"; } catch { /* Treat unavailable storage as a first run. */ }
-    try { if (firstRun) storage?.setItem(DEFAULT_PDF_FIRST_RUN_SEEN_KEY, "true"); } catch { /* The first-run dialog remains available from Options. */ }
+    try { firstRun = storage?.getItem(DEFAULT_PDF_FIRST_RUN_SEEN_KEY) !== "true"; } catch { /* ignore */ }
+    try { if (firstRun) storage?.setItem(DEFAULT_PDF_FIRST_RUN_SEEN_KEY, "true"); } catch { /* ignore */ }
     if (firstRun || startupPrompt?.checked) {
       this.appDocument().defaultView?.setTimeout(() => this.showDialog("#default-pdf-dialog"), 500);
     }
-  }
-
-  private safeStorage(): Storage | undefined {
-    try { return this.appDocument().defaultView?.localStorage; } catch { return undefined; }
   }
 
   private async openDefaultPdfSettings(errorSelector: string, dialogSelector?: string): Promise<void> {
@@ -758,13 +1380,169 @@ export class PdfReaderUi {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Password Prompt (Encrypted PDFs)
+  // ---------------------------------------------------------------------------
+  private showPasswordPrompt(tab: ReaderTab, incorrect: boolean): void {
+    this.pendingPasswordTabId = tab.id;
+    const docName = this.optional("#password-document-name");
+    const input = this.optional<HTMLInputElement>("#pdf-password-input");
+    const err = this.optional("#pdf-password-error");
+    if (docName) docName.textContent = tab.name;
+    if (input) {
+      input.value = "";
+      input.type = "password";
+    }
+    const toggle = this.optional<HTMLButtonElement>("#pdf-password-toggle");
+    if (toggle) {
+      toggle.textContent = "Show";
+      toggle.setAttribute("aria-pressed", "false");
+    }
+    if (err) {
+      err.hidden = !incorrect;
+      err.textContent = incorrect ? "Incorrect password. Please try again." : "";
+    }
+    this.showDialog("#password-dialog");
+    input?.focus();
+  }
+
+  private cancelPasswordPrompt(): void {
+    const tabId = this.pendingPasswordTabId;
+    this.pendingPasswordTabId = undefined;
+    this.closeDialog(this.optional<HTMLDialogElement>("#password-dialog"));
+    if (tabId) void this.closeTabById(tabId);
+  }
+
+  // ---------------------------------------------------------------------------
+  // GitHub Releases Updater
+  // ---------------------------------------------------------------------------
+  async checkForUpdates(manual: boolean): Promise<void> {
+    if (this.checkingUpdates) return;
+    this.checkingUpdates = true;
+    const settingsStatus = this.optional("#settings-update-status");
+    const title = this.optional("#update-title");
+    const versionRow = this.optional("#update-version-row");
+    const notesWrap = this.optional("#update-notes-wrap");
+    const notes = this.optional("#update-notes");
+    const statusEl = this.optional("#update-status");
+    const skipBtn = this.optional<HTMLButtonElement>("#update-skip");
+    const openBtn = this.optional<HTMLButtonElement>("#update-open-release");
+    const installBtn = this.optional<HTMLButtonElement>("#update-install");
+    const closeBtn = this.optional<HTMLButtonElement>("#update-close-btn");
+
+    if (settingsStatus) settingsStatus.textContent = "Checking GitHub Releases…";
+    if (manual) {
+      if (title) title.textContent = "Checking for updates…";
+      if (versionRow) versionRow.hidden = true;
+      if (notesWrap) notesWrap.hidden = true;
+      if (statusEl) statusEl.textContent = "Contacting GitHub Releases…";
+      if (skipBtn) skipBtn.hidden = true;
+      if (openBtn) openBtn.hidden = true;
+      if (installBtn) installBtn.hidden = true;
+      if (closeBtn) closeBtn.hidden = false;
+      this.showDialog("#update-dialog");
+    }
+
+    try {
+      const info = await this.bridge.invoke<UpdateCheckResult>("check_for_updates");
+      this.latestUpdateInfo = info;
+      if (!info.update_available) {
+        const msg = `You're up to date (v${info.current_version}).`;
+        if (settingsStatus) settingsStatus.textContent = msg;
+        if (manual) {
+          if (title) title.textContent = "LitheXPDF is up to date";
+          if (statusEl) statusEl.textContent = msg;
+          if (openBtn) openBtn.hidden = false;
+        }
+        return;
+      }
+
+      if (!manual && readSkippedUpdateVersion() === info.latest_version) {
+        if (settingsStatus) settingsStatus.textContent = `v${info.latest_version} available (skipped).`;
+        return;
+      }
+
+      if (settingsStatus) settingsStatus.textContent = `v${info.latest_version} is available.`;
+      if (title) title.textContent = `LitheXPDF v${info.latest_version} is available`;
+      const curBadge = this.optional("#update-current-badge");
+      const latBadge = this.optional("#update-latest-badge");
+      const archBadge = this.optional("#update-arch-badge");
+      if (curBadge) curBadge.textContent = `Current v${info.current_version}`;
+      if (latBadge) latBadge.textContent = `Latest v${info.latest_version}`;
+      if (archBadge) archBadge.textContent = `Windows ${info.arch}`;
+      if (versionRow) versionRow.hidden = false;
+      if (notes && notesWrap) {
+        notes.textContent = info.release_notes.trim() || "View full release notes on GitHub.";
+        notesWrap.hidden = false;
+      }
+      if (statusEl) {
+        statusEl.textContent = info.asset_download_url
+          ? `Ready to download ${info.asset_name}.`
+          : "No direct MSI found for this architecture. Open GitHub Releases to download manually.";
+      }
+      if (skipBtn) skipBtn.hidden = false;
+      if (openBtn) openBtn.hidden = false;
+      if (installBtn) {
+        installBtn.hidden = !info.asset_download_url;
+        installBtn.disabled = false;
+        installBtn.textContent = "Download & Install";
+      }
+      if (closeBtn) closeBtn.hidden = Boolean(info.asset_download_url);
+      if (!manual) this.showDialog("#update-dialog");
+    } catch (error) {
+      const msg = errorMessage(error);
+      if (settingsStatus) settingsStatus.textContent = `Update check failed: ${msg}`;
+      if (manual) {
+        if (title) title.textContent = "Could not check for updates";
+        if (statusEl) statusEl.textContent = msg;
+      }
+    } finally {
+      this.checkingUpdates = false;
+    }
+  }
+
+  private async downloadAndInstallUpdate(): Promise<void> {
+    const info = this.latestUpdateInfo;
+    if (!info?.asset_download_url || !info.asset_name) return;
+    const installBtn = this.optional<HTMLButtonElement>("#update-install");
+    const statusEl = this.optional("#update-status");
+    if (installBtn) {
+      installBtn.disabled = true;
+      installBtn.textContent = "Downloading…";
+    }
+    if (statusEl) statusEl.textContent = `Downloading ${info.asset_name}…`;
+    try {
+      await this.bridge.invoke<string>("download_and_launch_update", {
+        downloadUrl: info.asset_download_url,
+        fileName: info.asset_name,
+      });
+      if (statusEl) statusEl.textContent = "Installer launched. Follow Windows Installer prompts to complete the update.";
+      if (installBtn) installBtn.textContent = "Installer launched";
+    } catch (error) {
+      if (statusEl) statusEl.textContent = `Download failed: ${errorMessage(error)}`;
+      if (installBtn) {
+        installBtn.disabled = false;
+        installBtn.textContent = "Retry download";
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Keyboard Shortcuts & Zoom / Rotation
+  // ---------------------------------------------------------------------------
   private handleKeyboardShortcuts(event: KeyboardEvent): void {
     const target = event.target;
     const isEditing = target instanceof HTMLElement
       && (target.isContentEditable || target.matches("input, textarea, select"));
-    if (event.key === "F1") {
+
+    if (event.key === "F1" || (event.key === "?" && !isEditing && !event.ctrlKey && !event.metaKey && !event.altKey)) {
       event.preventDefault();
       this.showDialog("#help-dialog");
+      return;
+    }
+    if (event.key === "F3" && this.searchMatches.length > 0) {
+      event.preventDefault();
+      this.stepSearchMatch(event.shiftKey ? -1 : 1);
       return;
     }
     if (!(event.ctrlKey || event.metaKey) && !event.altKey && !isEditing) {
@@ -774,6 +1552,15 @@ export class PdfReaderUi {
       } else if (event.key === "ArrowRight" && this.current) {
         event.preventDefault();
         this.navigateToPage(this.pageIndex + 1);
+      } else if (event.key === "Home" && this.current) {
+        event.preventDefault();
+        this.navigateToPage(0);
+      } else if (event.key === "End" && this.current) {
+        event.preventDefault();
+        this.navigateToPage(this.current.page_count - 1);
+      } else if (event.key === "Escape" && !this.searchPanel.hidden) {
+        event.preventDefault();
+        this.closeFindBar();
       }
       return;
     }
@@ -783,8 +1570,13 @@ export class PdfReaderUi {
     else if (key === "t") { event.preventDefault(); void this.openPicker(); }
     else if (key === "w") { event.preventDefault(); void this.close(); }
     else if (key === "p") { event.preventDefault(); this.openPrintDialog(); }
+    else if (key === "f" && this.current) { event.preventDefault(); this.openFindBar(); }
+    else if (key === "b" && this.current) { event.preventDefault(); this.toggleSidebar(); }
+    else if (key === ",") { event.preventDefault(); this.showDialog("#settings-dialog"); }
+    else if (key === "/") { event.preventDefault(); this.showDialog("#help-dialog"); }
     else if (key === "+" || key === "=") { event.preventDefault(); this.changeZoom(0.1); }
     else if (key === "-") { event.preventDefault(); this.changeZoom(-0.1); }
+    else if (key === "0") { event.preventDefault(); this.resetZoom(); }
     else if (key === "tab" && this.tabs.length > 1) {
       event.preventDefault();
       const index = this.tabs.findIndex((tab) => tab.id === this.activeTabId);
@@ -799,7 +1591,12 @@ export class PdfReaderUi {
     this.pageStack.style.maxWidth = Math.round(1200 * this.zoom) + "px";
     this.pageStack.dataset.zoom = String(this.zoom);
     if (this.zoomLevel) this.zoomLevel.textContent = Math.round(this.zoom * 100) + "%";
-    this.syncTextLayerScales();
+    this.syncOverlayLayerLayouts();
+  }
+
+  private resetZoom(): void {
+    if (!this.current || this.zoom === 1) return;
+    this.changeZoom(1 - this.zoom);
   }
 
   private changeZoom(delta: number): void {
@@ -808,18 +1605,26 @@ export class PdfReaderUi {
     if (next === this.zoom) return;
     this.zoom = next;
     this.saveActiveTabState();
-    this.clearRenderedTextLayers();
+    this.clearSelectionOverlay();
     this.applyZoom();
-    this.clearPrefetchCache();
-    this.prefetchCapacityBlocked = false;
-    this.prefetchCursor = this.pageIndex + 1;
-    const top = this.viewer.scrollTop;
-    const left = this.viewer.scrollLeft;
-    void this.showPage(this.pageIndex, false, true);
-    this.appDocument().defaultView?.requestAnimationFrame(() => {
-      this.viewer.scrollTop = top;
-      this.viewer.scrollLeft = left;
-    });
+    this.updateControls();
+
+    if (this.zoomRenderTimer !== undefined) clearTimeout(this.zoomRenderTimer);
+    this.zoomRenderTimer = setTimeout(() => {
+      this.zoomRenderTimer = undefined;
+      if (!this.current) return;
+      this.clearRenderedTextLayers();
+      this.clearPrefetchCache();
+      this.prefetchCapacityBlocked = false;
+      this.prefetchCursor = this.pageIndex + 1;
+      const top = this.viewer.scrollTop;
+      const left = this.viewer.scrollLeft;
+      void this.showPage(this.pageIndex, false, true);
+      this.appDocument().defaultView?.requestAnimationFrame(() => {
+        this.viewer.scrollTop = top;
+        this.viewer.scrollLeft = left;
+      });
+    }, ZOOM_DEBOUNCE_MS);
   }
 
   private rotateCurrentView(delta: -90 | 90): void {
@@ -834,7 +1639,12 @@ export class PdfReaderUi {
     this.saveActiveTabState();
     this.clearRenderedTextLayers();
     this.applyRotationToSlots();
-    if (this.current) void this.fetchAndRenderTextLayer(this.pageIndex, this.current);
+    this.syncOverlayLayerLayouts();
+    if (this.current) {
+      void this.fetchAndRenderTextLayer(this.pageIndex, this.current);
+      void this.fetchAndRenderPageLinks(this.pageIndex, this.current);
+      void this.refreshPageSearchHighlights(this.pageIndex);
+    }
     this.appDocument().defaultView?.requestAnimationFrame(() => {
       if (slot && this.pageSlots[this.pageIndex] === slot) {
         const top = slot.getBoundingClientRect().top - this.viewer.getBoundingClientRect().top + this.viewer.scrollTop;
@@ -881,6 +1691,9 @@ export class PdfReaderUi {
     image.style.transform = `translate(-50%, -50%) rotate(${this.rotation}deg)`;
   }
 
+  // ---------------------------------------------------------------------------
+  // Printing & Exporting
+  // ---------------------------------------------------------------------------
   private selectedPrintScope(): PrintScope {
     const selected = this.optional<HTMLInputElement>('input[name="print-scope"]:checked')?.value;
     return selected === "allPages" || selected === "range" ? selected : "currentPage";
@@ -942,7 +1755,6 @@ export class PdfReaderUi {
     this.clearError();
     this.status.textContent = "Exporting page…";
     try {
-      // Re-render independently of viewport zoom, within the worker's bitmap limits.
       const [width, height] = targetDimensions(doc.page_width_points * 2, doc.page_width_points, doc.page_height_points);
       const buffer = await this.bridge.invoke<ArrayBuffer>("render_page", {
         requestToken: crypto.randomUUID(), documentId: doc.document_id, generation: doc.generation,
@@ -1034,7 +1846,7 @@ export class PdfReaderUi {
     if (value !== "current" && value !== "nearby" && value !== "balanced" && value !== "maximum") return;
     this.renderMode = value;
     this.prefetchCapacityBlocked = false;
-    try { this.appDocument().defaultView?.localStorage.setItem(RENDER_MODE_STORAGE_KEY, value); } catch { /* The selected mode remains active for this session. */ }
+    try { this.appDocument().defaultView?.localStorage.setItem(RENDER_MODE_STORAGE_KEY, value); } catch { /* ignore */ }
     this.syncRenderModeSettings();
     this.cancelPrefetch();
     if (value === "current") {
@@ -1049,9 +1861,7 @@ export class PdfReaderUi {
   private setHighQualityRendering(enabled: boolean): void {
     if (this.highQualityRendering === enabled) return;
     this.highQualityRendering = enabled;
-    try {
-      this.appDocument().defaultView?.localStorage.setItem(RENDER_QUALITY_STORAGE_KEY, String(enabled));
-    } catch { /* Keep the preference for this session if storage is unavailable. */ }
+    try { this.appDocument().defaultView?.localStorage.setItem(RENDER_QUALITY_STORAGE_KEY, String(enabled)); } catch { /* ignore */ }
     this.cancelPrefetch();
     this.prefetchCapacityBlocked = false;
     for (const pageIndex of this.pageImages.keys()) {
@@ -1061,40 +1871,20 @@ export class PdfReaderUi {
     if (this.current) void this.showPage(this.pageIndex, false, true);
   }
 
-  async close(): Promise<void> {
-    const closingId = this.activeTabId;
-    if (!closingId) {
-      await this.closeCurrentDocument();
-      return;
-    }
-    // Track for "restore recently closed"
-    const closingPath = this.tabs.find((t) => t.id === closingId)?.path;
-    if (closingPath) this.closedTabPaths = [closingPath, ...this.closedTabPaths.filter((p) => p !== closingPath)].slice(0, 10);
-    this.saveActiveTabState();
-    const closingIndex = this.tabs.findIndex((tab) => tab.id === closingId);
-    const nextId = this.tabs[closingIndex + 1]?.id ?? this.tabs[closingIndex - 1]?.id;
-    await this.closeCurrentDocument();
-    const latestIndex = this.tabs.findIndex((tab) => tab.id === closingId);
-    if (latestIndex >= 0) this.tabs.splice(latestIndex, 1);
-    this.activeTabId = undefined;
-    this.renderTabs();
-    this.persistSession();
-    if (nextId && this.tabs.some((tab) => tab.id === nextId)) await this.activateTab(nextId);
-  }
-
-  private required<T extends HTMLElement>(selector: string): T {
-    const element = this.root.querySelector<T>(selector);
-    if (!element) throw new Error(`Missing UI element ${selector}`);
-    return element;
-  }
-
-  private async openPicker(): Promise<void> {
-    this.clearError();
+  // ---------------------------------------------------------------------------
+  // Document Lifecycle: Open, Activate Tab, Close
+  // ---------------------------------------------------------------------------
+  async openPicker(): Promise<void> {
     try {
       const selected = await this.bridge.pickPdf();
-      if (typeof selected === "string") await this.open(selected);
-      else if (Array.isArray(selected)) for (const path of selected) await this.open(path);
-    } catch (error) { this.showError(error); }
+      if (!selected) return;
+      const paths = Array.isArray(selected) ? selected : [selected];
+      for (const path of paths) {
+        if (typeof path === "string" && path.length > 0) await this.open(path);
+      }
+    } catch (error) {
+      this.showError(error);
+    }
   }
 
   async open(path: string): Promise<void> {
@@ -1104,7 +1894,7 @@ export class PdfReaderUi {
       return;
     }
     if (this.tabs.length >= MAX_TABS) {
-      this.showError("This window has reached the " + MAX_TABS + "-tab limit. Close a document before opening another.");
+      this.showError(`You can have at most ${MAX_TABS} open tabs. Close a tab before opening another PDF.`);
       return;
     }
     const tab: ReaderTab = {
@@ -1123,20 +1913,49 @@ export class PdfReaderUi {
     this.persistSession();
   }
 
-  private async activateTab(tabId: string): Promise<void> {
+  async close(): Promise<void> {
+    const closingId = this.activeTabId;
+    if (!closingId) {
+      await this.closeCurrentDocument();
+      return;
+    }
+    const closingPath = this.tabs.find((t) => t.id === closingId)?.path;
+    if (closingPath) this.closedTabPaths = [closingPath, ...this.closedTabPaths.filter((p) => p !== closingPath)].slice(0, 10);
+    this.saveActiveTabState();
+    const closingIndex = this.tabs.findIndex((tab) => tab.id === closingId);
+    const nextId = this.tabs[closingIndex + 1]?.id ?? this.tabs[closingIndex - 1]?.id;
+    await this.closeCurrentDocument();
+    const latestIndex = this.tabs.findIndex((tab) => tab.id === closingId);
+    if (latestIndex >= 0) this.tabs.splice(latestIndex, 1);
+    this.activeTabId = undefined;
+    this.renderTabs();
+    this.persistSession();
+    if (nextId && this.tabs.some((tab) => tab.id === nextId)) await this.activateTab(nextId);
+  }
+
+  private async activateTab(tabId: string, forceRetry = false): Promise<void> {
     const tab = this.tabs.find((item) => item.id === tabId);
     if (!tab) return;
-    if (this.activeTabId === tabId && this.current) return;
+    if (!forceRetry && this.activeTabId === tabId && this.current) return;
 
     this.saveActiveTabState();
     const previousDocument = this.current;
     const token = ++this.generationToken;
     this.renderToken++;
+    if (this.zoomRenderTimer !== undefined) {
+      clearTimeout(this.zoomRenderTimer);
+      this.zoomRenderTimer = undefined;
+    }
     this.cancelCurrentRender();
     this.clearPrefetchState();
     this.clearImage();
     this.clearTextLayerState();
+    this.clearPageLinksState();
     this.clearSelectionOverlay();
+    this.clearThumbnails();
+    this.outlineLoaded = false;
+    this.outlineItems = [];
+    this.renderOutline();
     this.current = undefined;
     this.currentPath = undefined;
     this.activeTabId = tabId;
@@ -1156,7 +1975,7 @@ export class PdfReaderUi {
     this.pageStack.hidden = true;
     this.empty.hidden = true;
     this.name.textContent = tab.name;
-    this.status.textContent = "Opening PDF";
+    this.status.textContent = "Opening PDF…";
     this.loading.hidden = false;
     this.clearError();
     this.applyZoom();
@@ -1176,10 +1995,9 @@ export class PdfReaderUi {
     if (token !== this.generationToken) return;
 
     try {
-      const result = await this.bridge.invoke<OpenPdfResult>("open_pdf", {
-        documentId: tab.id,
-        path: tab.path,
-      });
+      const openArgs: Record<string, unknown> = { documentId: tab.id, path: tab.path };
+      if (tab.password !== undefined) openArgs.password = tab.password;
+      const result = await this.bridge.invoke<OpenPdfResult>("open_pdf", openArgs);
       if (token !== this.generationToken) {
         await this.bridge.invoke("close_pdf", { documentId: result.document_id, generation: result.generation });
         return;
@@ -1215,6 +2033,9 @@ export class PdfReaderUi {
       this.pageSize.textContent = result.page_width_points.toFixed(0) + " × " + result.page_height_points.toFixed(0) + " pt";
       this.updateControls();
       this.renderTabs();
+      if (this.navSidebar && !this.navSidebar.hidden) {
+        this.selectSidebarTab(this.activeSidebarTab);
+      }
       await this.showPage(this.pageIndex, true);
     } catch (error) {
       if (token === this.generationToken) {
@@ -1228,14 +2049,21 @@ export class PdfReaderUi {
         this.name.textContent = tab.name;
         this.empty.hidden = false;
         this.updateControls();
-        this.showError(error);
+
+        const msg = errorMessage(error);
+        if (msg.includes("PASSWORD_REQUIRED") || msg.includes("PASSWORD_INCORRECT")) {
+          this.status.textContent = "Password required";
+          this.showPasswordPrompt(tab, msg.includes("PASSWORD_INCORRECT"));
+        } else {
+          this.showError(error);
+        }
       }
     }
   }
 
   private createPageSlots(doc: OpenPdfResult): void {
     this.pageSlots = Array.from({ length: doc.page_count }, (_, index) => {
-      const slot = document.createElement("section");
+      const slot = this.appDocument().createElement("section");
       slot.className = "page-slot";
       slot.dataset.pageIndex = String(index);
       slot.setAttribute("aria-label", `Page ${index + 1}`);
@@ -1257,7 +2085,7 @@ export class PdfReaderUi {
       let closest = this.pageIndex;
       let closestDistance = Number.POSITIVE_INFINITY;
       for (let index = 0; index < this.pageSlots.length; index++) {
-        const slot = this.pageSlots[index];
+        const slot = this.pageSlots[index]!;
         const top = slot.offsetTop;
         const bottom = top + slot.offsetHeight;
         const distance = center < top ? top - center : center > bottom ? center - bottom : 0;
@@ -1272,7 +2100,7 @@ export class PdfReaderUi {
 
   private navigateToPage(index: number): void {
     if (index < 0 || index >= this.pageSlots.length) return;
-    const slot = this.pageSlots[index];
+    const slot = this.pageSlots[index]!;
     if (typeof slot.scrollIntoView === "function") {
       slot.scrollIntoView({ behavior: "auto", block: "start" });
     } else {
@@ -1298,6 +2126,9 @@ export class PdfReaderUi {
     if (this.current) this.pageNumber.value = String(this.pageIndex + 1);
   }
 
+  // ---------------------------------------------------------------------------
+  // Bookmarks
+  // ---------------------------------------------------------------------------
   private async toggleBookmark(): Promise<void> {
     const doc = this.current;
     const path = this.currentPath;
@@ -1314,7 +2145,7 @@ export class PdfReaderUi {
       this.renderBookmarks();
       this.updateControls();
     } catch (error) {
-      this.showError(`Could not save bookmark: ${error instanceof Error ? error.message : String(error)}`);
+      this.showError(`Could not save bookmark: ${errorMessage(error)}`);
     }
   }
 
@@ -1330,7 +2161,7 @@ export class PdfReaderUi {
       open.textContent = `${bookmark.label} · page ${bookmark.pageNumber}`;
       open.addEventListener("click", () => {
         this.navigateToPage(bookmark.pageNumber - 1);
-        this.setBookmarksPanel(false);
+        if (!this.navSidebar) this.setBookmarksPanel(false);
       });
       const remove = this.image.ownerDocument.createElement("button");
       remove.type = "button";
@@ -1355,16 +2186,35 @@ export class PdfReaderUi {
       this.bookmarks = updated;
       this.renderBookmarks();
     } catch (error) {
-      this.showError(`Could not remove bookmark: ${error instanceof Error ? error.message : String(error)}`);
+      this.showError(`Could not remove bookmark: ${errorMessage(error)}`);
     }
   }
 
   private toggleBookmarksPanel(): void {
+    if (this.navSidebar) {
+      const isShowingBookmarks = !this.navSidebar.hidden && this.activeSidebarTab === "bookmarks";
+      if (isShowingBookmarks) {
+        this.setSidebarOpen(false);
+      } else {
+        this.activeSidebarTab = "bookmarks";
+        this.setSidebarOpen(true);
+      }
+      return;
+    }
     this.setBookmarksPanel(this.bookmarksPanel.hidden);
   }
 
   private setBookmarksPanel(open: boolean): void {
     if (open && !this.current) return;
+    if (this.navSidebar) {
+      if (open) {
+        this.activeSidebarTab = "bookmarks";
+        this.setSidebarOpen(true);
+      } else if (this.activeSidebarTab === "bookmarks") {
+        this.setSidebarOpen(false);
+      }
+      return;
+    }
     const restoreFocus = !open && this.bookmarksPanel.contains(this.appDocument().activeElement);
     this.bookmarksPanel.hidden = !open;
     this.bookmarksToggle.setAttribute("aria-expanded", String(open));
@@ -1379,17 +2229,49 @@ export class PdfReaderUi {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Floating Find Bar & On-Page Search Highlighting
+  // ---------------------------------------------------------------------------
+  private openFindBar(): void {
+    if (!this.current) return;
+    this.searchPanel.hidden = false;
+    this.findToggleButton?.setAttribute("aria-expanded", "true");
+    this.searchInput.focus();
+    this.searchInput.select();
+  }
+
+  private toggleFindBar(): void {
+    if (this.searchPanel.hidden) this.openFindBar();
+    else this.closeFindBar();
+  }
+
+  private closeFindBar(): void {
+    this.searchPanel.hidden = true;
+    this.findToggleButton?.setAttribute("aria-expanded", "false");
+    this.activeSearchQuery = "";
+    this.searchMatches = [];
+    this.activeSearchMatchIndex = -1;
+    this.searchRectsCache.clear();
+    this.clearSearchHighlights();
+  }
+
   private startSearch(immediate: boolean): void {
     const doc = this.current;
     const query = this.searchInput.value.trim();
     const sequence = ++this.searchSequence;
     if (this.searchTimer !== undefined) clearTimeout(this.searchTimer);
     this.searchTimer = undefined;
+    this.searchRectsCache.clear();
+    this.clearSearchHighlights();
     if (!doc || query.length === 0) {
       this.queuedSearch = undefined;
+      this.activeSearchQuery = "";
+      this.searchMatches = [];
+      this.activeSearchMatchIndex = -1;
       this.searchPanel.hidden = !doc;
       this.searchResults.replaceChildren();
       this.searchSummary.textContent = doc ? "Enter text to search for." : "";
+      this.updateSearchNavControls();
       return;
     }
     const request = {
@@ -1399,11 +2281,18 @@ export class PdfReaderUi {
       query,
       matchCase: this.searchMatchCase.checked,
       wholeWord: this.searchWholeWord.checked,
+      jumpToFirst: immediate,
     };
+    this.activeSearchQuery = query;
+    this.activeSearchMatchCase = request.matchCase;
+    this.activeSearchWholeWord = request.wholeWord;
     this.searchPanel.hidden = false;
-    this.bookmarksPanel.hidden = true;
-    this.bookmarksToggle.setAttribute("aria-expanded", "false");
-    this.searchSummary.textContent = "Searching document…";
+    this.findToggleButton?.setAttribute("aria-expanded", "true");
+    if (!this.navSidebar) {
+      this.bookmarksPanel.hidden = true;
+      this.bookmarksToggle.setAttribute("aria-expanded", "false");
+    }
+    this.searchSummary.textContent = "Searching…";
     this.searchResults.replaceChildren();
     if (immediate) this.queueSearch(request);
     else this.searchTimer = setTimeout(() => { this.searchTimer = undefined; this.queueSearch(request); }, 250);
@@ -1430,10 +2319,12 @@ export class PdfReaderUi {
       const result = validateTextSearchResponse(response, this.current?.page_count ?? 0);
       if (request.sequence === this.searchSequence
         && this.current?.document_id === request.documentId
-        && this.current.generation === request.generation) this.renderSearchResults(result);
+        && this.current.generation === request.generation) {
+        this.renderSearchResults(result, request.jumpToFirst);
+      }
     } catch (error) {
       if (request.sequence === this.searchSequence) {
-        this.searchSummary.textContent = `Search failed: ${error instanceof Error ? error.message : String(error)}`;
+        this.searchSummary.textContent = `Search failed: ${errorMessage(error)}`;
       }
     } finally {
       this.searchRunning = false;
@@ -1443,16 +2334,23 @@ export class PdfReaderUi {
     }
   }
 
-  private renderSearchResults(result: TextSearchResponse): void {
+  private renderSearchResults(result: TextSearchResponse, jumpToFirst = false): void {
     this.searchResults.replaceChildren();
+    this.searchMatches = result.matches;
     const count = result.matches.length;
+    const firstOnOrAfter = result.matches.findIndex((m) => m.page_index >= this.pageIndex);
+    this.activeSearchMatchIndex = count > 0 ? (firstOnOrAfter >= 0 ? firstOnOrAfter : 0) : -1;
+    this.activeSearchMatchFocused = false;
     this.searchSummary.textContent = count === 0
-      ? "No text matches found. Scanned-image pages are not searchable."
-      : `${result.truncated ? `First ${count} matches shown; refine your search. ` : ""}${count} match${count === 1 ? "" : "es"}.`;
-    for (const match of result.matches) {
+      ? "No matches found."
+      : `${result.truncated ? `First ${count} matches · ` : ""}${count} match${count === 1 ? "" : "es"}`;
+
+    for (let idx = 0; idx < result.matches.length; idx++) {
+      const match = result.matches[idx]!;
       const item = this.image.ownerDocument.createElement("li");
       const button = this.image.ownerDocument.createElement("button");
       button.type = "button";
+      button.dataset.matchIdx = String(idx);
       const page = this.image.ownerDocument.createElement("span");
       page.className = "result-page";
       page.textContent = `Page ${match.page_index + 1}`;
@@ -1461,11 +2359,134 @@ export class PdfReaderUi {
       excerpt.textContent = match.text;
       button.append(page, excerpt);
       button.addEventListener("click", () => {
-        this.navigateToPage(match.page_index);
-        this.searchPanel.hidden = true;
+        this.focusSearchMatch(idx);
       });
       item.append(button);
       this.searchResults.append(item);
+    }
+    this.updateSearchNavControls();
+    if (count > 0 && this.activeSearchMatchIndex >= 0) {
+      const targetMatch = this.searchMatches[this.activeSearchMatchIndex]!;
+      if (targetMatch.page_index === this.pageIndex) {
+        this.activeSearchMatchFocused = true;
+        void this.refreshPageSearchHighlights(this.pageIndex, true);
+      } else if (jumpToFirst && this.searchListToggle) {
+        this.focusSearchMatch(this.activeSearchMatchIndex);
+      }
+    }
+  }
+
+  private updateSearchNavControls(): void {
+    const count = this.searchMatches.length;
+    if (this.searchMatchCounter) {
+      this.searchMatchCounter.textContent = count > 0
+        ? `${this.activeSearchMatchIndex + 1} / ${count}`
+        : this.activeSearchQuery ? "0 / 0" : "";
+    }
+    if (this.searchPrevButton) this.searchPrevButton.disabled = count === 0;
+    if (this.searchNextButton) this.searchNextButton.disabled = count === 0;
+    this.searchResults.querySelectorAll<HTMLButtonElement>("button[data-match-idx]").forEach((btn) => {
+      btn.setAttribute("aria-current", String(Number(btn.dataset.matchIdx) === this.activeSearchMatchIndex));
+    });
+  }
+
+  private stepSearchMatch(delta: -1 | 1): void {
+    const count = this.searchMatches.length;
+    if (count === 0) return;
+    if (!this.activeSearchMatchFocused && this.activeSearchMatchIndex >= 0 && delta === 1) {
+      this.focusSearchMatch(this.activeSearchMatchIndex);
+      return;
+    }
+    const next = (this.activeSearchMatchIndex + delta + count) % count;
+    this.focusSearchMatch(next);
+  }
+
+  private focusSearchMatch(globalIndex: number): void {
+    const match = this.searchMatches[globalIndex];
+    if (!match) return;
+    this.activeSearchMatchIndex = globalIndex;
+    this.activeSearchMatchFocused = true;
+    this.updateSearchNavControls();
+    if (match.page_index !== this.pageIndex) {
+      this.navigateToPage(match.page_index);
+    } else {
+      void this.refreshPageSearchHighlights(match.page_index, true);
+    }
+  }
+
+  private clearSearchHighlights(): void {
+    this.viewer.querySelectorAll(".search-highlight-layer").forEach((el) => el.remove());
+  }
+
+  private async refreshPageSearchHighlights(pageIndex: number, scrollToActive = false): Promise<void> {
+    const doc = this.current;
+    if (!doc || !this.activeSearchQuery) {
+      this.clearSearchHighlights();
+      return;
+    }
+    const cacheKey = `${doc.document_id}:${doc.generation}:${pageIndex}:${this.activeSearchQuery}:${this.activeSearchMatchCase}:${this.activeSearchWholeWord}`;
+    let rects = this.searchRectsCache.get(cacheKey);
+    if (!rects) {
+      try {
+        const buffer = await this.bridge.invoke<ArrayBuffer>("get_search_rects", {
+          documentId: doc.document_id,
+          generation: doc.generation,
+          pageIndex,
+          query: this.activeSearchQuery,
+          matchCase: this.activeSearchMatchCase,
+          wholeWord: this.activeSearchWholeWord,
+        });
+        if (this.current?.document_id !== doc.document_id || this.current.generation !== doc.generation) return;
+        rects = parseSearchRectsBuffer(buffer);
+        this.searchRectsCache.set(cacheKey, rects);
+      } catch {
+        return;
+      }
+    }
+    const slot = this.pageSlots[pageIndex];
+    if (!slot || !rects) return;
+    slot.querySelectorAll(".search-highlight-layer").forEach((el) => el.remove());
+    if (rects.length === 0) return;
+
+    const pageW = doc.page_width_points;
+    const pageH = doc.page_height_points;
+    if (pageW <= 0 || pageH <= 0) return;
+
+    // Determine which per-page match index corresponds to activeSearchMatchIndex
+    let activeLocalIndex = -1;
+    if (this.activeSearchMatchIndex >= 0 && this.searchMatches[this.activeSearchMatchIndex]?.page_index === pageIndex) {
+      let local = 0;
+      for (let i = 0; i < this.activeSearchMatchIndex; i++) {
+        if (this.searchMatches[i]?.page_index === pageIndex) local++;
+      }
+      activeLocalIndex = local;
+    }
+
+    const layer = this.appDocument().createElement("div");
+    layer.className = "search-highlight-layer";
+    layer.setAttribute("aria-hidden", "true");
+    layer.dataset.pageWidth = String(pageW);
+    layer.dataset.pageHeight = String(pageH);
+    this.applyOverlayLayerLayout(layer, slot, pageW, pageH, false);
+
+    let firstActiveEl: HTMLElement | null = null;
+    for (const r of rects) {
+      const box = this.appDocument().createElement("div");
+      box.className = "search-highlight-rect";
+      if (r.matchIndex === activeLocalIndex) {
+        box.classList.add("active");
+        if (!firstActiveEl) firstActiveEl = box;
+      }
+      box.style.left = ((r.x / pageW) * 100).toFixed(4) + "%";
+      box.style.top = ((r.y / pageH) * 100).toFixed(4) + "%";
+      box.style.width = ((r.w / pageW) * 100).toFixed(4) + "%";
+      box.style.height = ((r.h / pageH) * 100).toFixed(4) + "%";
+      layer.append(box);
+    }
+    slot.append(layer);
+
+    if (scrollToActive && firstActiveEl && typeof firstActiveEl.scrollIntoView === "function") {
+      firstActiveEl.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
     }
   }
 
@@ -1474,12 +2495,24 @@ export class PdfReaderUi {
     if (this.searchTimer !== undefined) clearTimeout(this.searchTimer);
     this.searchTimer = undefined;
     this.queuedSearch = undefined;
+    this.activeSearchQuery = "";
+    this.searchMatches = [];
+    this.activeSearchMatchIndex = -1;
+    this.searchRectsCache.clear();
+    this.clearSearchHighlights();
     this.searchInput.value = "";
     this.searchSummary.textContent = "";
     this.searchResults.replaceChildren();
+    this.searchResults.hidden = true;
+    this.searchListToggle?.setAttribute("aria-expanded", "false");
     this.searchPanel.hidden = true;
+    this.findToggleButton?.setAttribute("aria-expanded", "false");
+    this.updateSearchNavControls();
   }
 
+  // ---------------------------------------------------------------------------
+  // Page Rendering & Bounded Prefetch
+  // ---------------------------------------------------------------------------
   private async showPage(index: number, opening = false, forceRender = false): Promise<void> {
     const doc = this.current;
     if (!doc || index < 0 || index >= doc.page_count) return;
@@ -1493,16 +2526,18 @@ export class PdfReaderUi {
     this.clearError();
     if (opening) {
       this.loading.hidden = false;
-      this.status.textContent = "Preparing pages";
+      this.status.textContent = "Preparing pages…";
     } else {
       this.loading.hidden = true;
     }
     this.pageIndex = index;
+    this.highlightActiveThumbnail();
     this.prunePrefetchedPages(index);
     this.pageNumber.value = String(index + 1);
     this.pageNumber.setAttribute("aria-invalid", "false");
     this.pageTotal.textContent = "/ " + doc.page_count;
     this.updateControls();
+
     const isCurrentRequest = () => generationToken === this.generationToken
       && renderToken === this.renderToken
       && this.current?.document_id === doc.document_id
@@ -1525,7 +2560,8 @@ export class PdfReaderUi {
           const requestToken = crypto.randomUUID();
           this.activeRequestToken = requestToken;
           const dpr = Math.min(globalThis.devicePixelRatio || 1, 2);
-          const cssWidth = Math.max(1, this.pageStack.clientWidth || this.viewer.clientWidth - 56 || 1000);
+          const fallbackWidth = Math.max(240, (this.viewer.clientWidth > 200 ? this.viewer.clientWidth - 56 : 1000) * this.zoom);
+          const cssWidth = Math.max(240, this.pageStack.clientWidth || fallbackWidth);
           const qualityScale = this.highQualityRendering ? 2 : 1;
           const [width, height] = targetDimensions(cssWidth * dpr * qualityScale, doc.page_width_points, doc.page_height_points);
           try {
@@ -1551,6 +2587,10 @@ export class PdfReaderUi {
       this.activatePageImage(index, cached);
       this.applyImageRotation(cached.image, index);
       void this.fetchAndRenderTextLayer(index, doc);
+      void this.fetchAndRenderPageLinks(index, doc);
+      if (this.activeSearchQuery) {
+        void this.refreshPageSearchHighlights(index, true);
+      }
       if (cached.loaded) {
         this.loading.hidden = true;
         this.status.textContent = "Ready";
@@ -1609,7 +2649,8 @@ export class PdfReaderUi {
   private async runPrefetch(task: PrefetchTask, doc: OpenPdfResult): Promise<ArrayBuffer | undefined> {
     try {
       const dpr = Math.min(globalThis.devicePixelRatio || 1, 2);
-      const cssWidth = Math.max(1, this.pageStack.clientWidth || this.viewer.clientWidth - 56 || 1000);
+      const fallbackWidth = Math.max(240, (this.viewer.clientWidth > 200 ? this.viewer.clientWidth - 56 : 1000) * this.zoom);
+      const cssWidth = Math.max(240, this.pageStack.clientWidth || fallbackWidth);
       const qualityScale = this.highQualityRendering ? 2 : 1;
       const [width, height] = targetDimensions(cssWidth * dpr * qualityScale, doc.page_width_points, doc.page_height_points);
       const buffer = await this.bridge.invoke<ArrayBuffer>("render_page", {
@@ -1788,10 +2829,20 @@ export class PdfReaderUi {
     const current = this.current;
     ++this.generationToken;
     ++this.renderToken;
+    if (this.zoomRenderTimer !== undefined) {
+      clearTimeout(this.zoomRenderTimer);
+      this.zoomRenderTimer = undefined;
+    }
     this.cancelCurrentRender();
     this.clearPrefetchState();
     this.clearTextLayerState();
+    this.clearPageLinksState();
     this.clearSelectionOverlay();
+    this.clearThumbnails();
+    this.outlineLoaded = false;
+    this.outlineItems = [];
+    this.renderOutline();
+    this.setSidebarOpen(false);
     this.current = undefined;
     this.currentPath = undefined;
     this.bookmarks = [];
@@ -1803,12 +2854,12 @@ export class PdfReaderUi {
     this.scrollTimer = undefined;
     this.clearImage();
     this.loading.hidden = false;
-    this.status.textContent = "Closing document";
+    this.status.textContent = "Closing document…";
     this.updateControls();
     if (!current) { this.loading.hidden = true; this.empty.hidden = false; return; }
     try {
       await this.bridge.invoke("close_pdf", { documentId: current.document_id, generation: current.generation });
-      this.status.textContent = "Document closed";
+      this.status.textContent = "Ready";
     } catch (error) { this.showError(error); }
     finally {
       this.loading.hidden = true;
@@ -1853,23 +2904,27 @@ export class PdfReaderUi {
 
   private clearError(): void { this.error.hidden = true; this.error.textContent = ""; }
   private showError(error: unknown): void {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     this.status.textContent = "Unable to display PDF";
     this.error.textContent = message;
     this.error.hidden = false;
   }
+
   private updateControls(): void {
     const doc = this.current;
     this.closeButton.disabled = !doc;
+    if (this.sidebarToggle) this.sidebarToggle.disabled = !doc;
+    if (this.findToggleButton) this.findToggleButton.disabled = !doc;
     if (this.zoomInButton) this.zoomInButton.disabled = !doc || this.zoom >= 4;
     if (this.zoomOutButton) this.zoomOutButton.disabled = !doc || this.zoom <= 0.25;
+    if (this.zoomLevel instanceof HTMLButtonElement) this.zoomLevel.disabled = !doc;
     if (this.rotateLeftButton) this.rotateLeftButton.disabled = !doc;
     if (this.rotateRightButton) this.rotateRightButton.disabled = !doc;
     const menuRotateLeft = this.optional<HTMLButtonElement>("#menu-rotate-left");
     const menuRotateRight = this.optional<HTMLButtonElement>("#menu-rotate-right");
+    const menuPrint = this.optional<HTMLButtonElement>("#menu-print");
     if (menuRotateLeft) menuRotateLeft.disabled = !doc;
     if (menuRotateRight) menuRotateRight.disabled = !doc;
-    const menuPrint = this.optional<HTMLButtonElement>("#menu-print");
     if (menuPrint) menuPrint.disabled = !doc;
     if (this.printButton) this.printButton.disabled = !doc;
     for (const format of ["png", "jpg"] as const) {
@@ -1890,26 +2945,43 @@ export class PdfReaderUi {
     this.searchWholeWord.disabled = !doc;
     const currentIsBookmarked = this.bookmarks.some((bookmark) => bookmark.pageNumber === this.pageIndex + 1);
     this.bookmarkButton.textContent = currentIsBookmarked ? "★" : "☆";
+    this.bookmarkButton.dataset.bookmarked = String(currentIsBookmarked);
     this.bookmarkButton.setAttribute("aria-label", currentIsBookmarked ? "Remove bookmark from current page" : "Bookmark current page");
     this.bookmarkButton.title = currentIsBookmarked ? "Remove bookmark" : "Bookmark current page";
     this.openButton.disabled = false;
   }
 
+  // ---------------------------------------------------------------------------
+  // Text Layer, Hyperlinks & Selection Overlays
+  // ---------------------------------------------------------------------------
   private clearTextLayerState(): void {
     this.textLayerCache.clear();
     this.textLayerPending.clear();
   }
 
+  private clearPageLinksState(): void {
+    this.pageLinksCache.clear();
+    this.pageLinksPending.clear();
+  }
+
   private clearRenderedTextLayers(): void {
-    this.viewer.querySelectorAll(".text-layer").forEach((el) => el.remove());
+    this.viewer.querySelectorAll(".text-layer, .link-layer").forEach((el) => el.remove());
     this.clearSelectionOverlay();
   }
 
-  private applyTextLayerLayout(layer: HTMLElement, slot: HTMLElement, pageW: number, pageH: number): void {
-    const pageHRotated = this.rotation % 180 === 0 ? pageH : pageW;
-    const slotH = slot.clientHeight;
-    const scaleY = slotH > 0 && pageHRotated > 0 ? slotH / pageHRotated : 1;
-    layer.style.fontSize = `${(100 * scaleY).toFixed(2)}px`;
+  private applyOverlayLayerLayout(
+    layer: HTMLElement,
+    slot: HTMLElement,
+    pageW: number,
+    pageH: number,
+    withFontScale: boolean,
+  ): void {
+    if (withFontScale) {
+      const pageHRotated = this.rotation % 180 === 0 ? pageH : pageW;
+      const slotH = slot.clientHeight;
+      const scaleY = slotH > 0 && pageHRotated > 0 ? slotH / pageHRotated : 1;
+      layer.style.fontSize = `${(100 * scaleY).toFixed(2)}px`;
+    }
     if (this.rotation === 0) {
       layer.style.position = "";
       layer.style.inset = "";
@@ -1939,15 +3011,17 @@ export class PdfReaderUi {
     layer.style.transform = `translate(-50%, -50%) rotate(${this.rotation}deg)`;
   }
 
-  private syncTextLayerScales(): void {
+  private syncOverlayLayerLayouts(): void {
     const doc = this.current;
     if (!doc) return;
-    this.viewer.querySelectorAll<HTMLElement>(".text-layer").forEach((layer) => {
+    this.viewer.querySelectorAll<HTMLElement>(".text-layer, .link-layer, .search-highlight-layer").forEach((layer) => {
       const slot = layer.parentElement;
       if (!slot) return;
       const pageW = Number(layer.dataset.pageWidth) || doc.page_width_points;
       const pageH = Number(layer.dataset.pageHeight) || doc.page_height_points;
-      if (pageW > 0 && pageH > 0) this.applyTextLayerLayout(layer, slot, pageW, pageH);
+      if (pageW > 0 && pageH > 0) {
+        this.applyOverlayLayerLayout(layer, slot, pageW, pageH, layer.classList.contains("text-layer"));
+      }
     });
   }
 
@@ -1986,7 +3060,7 @@ export class PdfReaderUi {
       layer.setAttribute("aria-hidden", "true");
       layer.dataset.pageWidth = String(pageW);
       layer.dataset.pageHeight = String(pageH);
-      this.applyTextLayerLayout(layer, slot, pageW, pageH);
+      this.applyOverlayLayerLayout(layer, slot, pageW, pageH, true);
       for (const span of spans) {
         const el = this.appDocument().createElement("span");
         el.textContent = span.t;
@@ -2007,6 +3081,71 @@ export class PdfReaderUi {
       }
     } finally {
       this.textLayerPending.delete(pendingKey);
+    }
+  }
+
+  private async fetchAndRenderPageLinks(pageIndex: number, doc: OpenPdfResult): Promise<void> {
+    if (this.current?.document_id !== doc.document_id || this.current.generation !== doc.generation) return;
+    const pendingKey = `${doc.document_id}:${doc.generation}:${pageIndex}`;
+    if (this.pageLinksPending.has(pendingKey)) return;
+    this.pageLinksPending.add(pendingKey);
+    try {
+      let links = this.pageLinksCache.get(pageIndex);
+      if (!links) {
+        try {
+          const buffer = await this.bridge.invoke<ArrayBuffer>("get_page_links", {
+            documentId: doc.document_id,
+            generation: doc.generation,
+            pageIndex,
+          });
+          if (this.current?.document_id !== doc.document_id || this.current.generation !== doc.generation) return;
+          links = parsePageLinksBuffer(buffer);
+          this.pageLinksCache.set(pageIndex, links);
+        } catch {
+          return;
+        }
+      }
+      if (!links.length) return;
+      if (this.current?.document_id !== doc.document_id || this.current.generation !== doc.generation) return;
+      const slot = this.pageSlots[pageIndex];
+      if (!slot) return;
+      const pageW = doc.page_width_points;
+      const pageH = doc.page_height_points;
+      if (pageW <= 0 || pageH <= 0) return;
+
+      slot.querySelectorAll(".link-layer").forEach((el) => el.remove());
+      const layer = this.appDocument().createElement("div");
+      layer.className = "link-layer";
+      layer.dataset.pageWidth = String(pageW);
+      layer.dataset.pageHeight = String(pageH);
+      this.applyOverlayLayerLayout(layer, slot, pageW, pageH, false);
+
+      for (const link of links) {
+        const hotspot = this.appDocument().createElement("button");
+        hotspot.type = "button";
+        hotspot.className = "pdf-link-hotspot";
+        hotspot.style.left = ((link.x / pageW) * 100).toFixed(4) + "%";
+        hotspot.style.top = ((link.y / pageH) * 100).toFixed(4) + "%";
+        hotspot.style.width = ((link.w / pageW) * 100).toFixed(4) + "%";
+        hotspot.style.height = ((link.h / pageH) * 100).toFixed(4) + "%";
+        if (link.kind === "page" && typeof link.targetPage === "number") {
+          const dest = link.targetPage;
+          hotspot.title = `Go to page ${dest + 1}`;
+          hotspot.setAttribute("aria-label", `Go to page ${dest + 1}`);
+          hotspot.addEventListener("click", () => this.navigateToPage(dest));
+        } else if (link.kind === "uri" && link.uri) {
+          const url = link.uri;
+          hotspot.title = url;
+          hotspot.setAttribute("aria-label", `Open external link ${url}`);
+          hotspot.addEventListener("click", () => {
+            void this.bridge.invoke("open_external_url", { url }).catch((err) => this.showError(err));
+          });
+        }
+        layer.append(hotspot);
+      }
+      slot.append(layer);
+    } finally {
+      this.pageLinksPending.delete(pendingKey);
     }
   }
 
@@ -2033,7 +3172,6 @@ export class PdfReaderUi {
       this.clearSelectionOverlay();
       return;
     }
-
     const range = selection.getRangeAt(0);
     const startNode = range.startContainer;
     const endNode = range.endContainer;
@@ -2043,37 +3181,32 @@ export class PdfReaderUi {
       this.clearSelectionOverlay();
       return;
     }
-
     const clientRects = range.getClientRects();
     if (!clientRects || clientRects.length === 0) {
       this.clearSelectionOverlay();
       return;
     }
 
-    // Clear existing selection rects
     this.viewer.querySelectorAll(".selection-layer").forEach((layer) => layer.replaceChildren());
-
     for (let i = 0; i < this.pageSlots.length; i++) {
       const slot = this.pageSlots[i];
       if (!slot) continue;
       const slotRect = slot.getBoundingClientRect();
       if (slotRect.width <= 0 || slotRect.height <= 0) continue;
 
-      // Filter client rects intersecting this slot
       const slotRects: DOMRect[] = [];
       for (let r = 0; r < clientRects.length; r++) {
         const cr = clientRects[r]!;
         if (cr.width <= 0 || cr.height <= 0) continue;
         if (
-          cr.bottom > slotRect.top + 0.5 &&
-          cr.top < slotRect.bottom - 0.5 &&
-          cr.right > slotRect.left + 0.5 &&
-          cr.left < slotRect.right - 0.5
+          cr.bottom > slotRect.top + 0.5
+          && cr.top < slotRect.bottom - 0.5
+          && cr.right > slotRect.left + 0.5
+          && cr.left < slotRect.right - 0.5
         ) {
           slotRects.push(cr);
         }
       }
-
       if (slotRects.length === 0) continue;
 
       const merged = mergeLineRects(slotRects, slotRect);
@@ -2086,7 +3219,6 @@ export class PdfReaderUi {
         layer.setAttribute("aria-hidden", "true");
         slot.appendChild(layer);
       }
-
       for (const m of merged) {
         const div = doc.createElement("div");
         div.className = "selection-rect";
@@ -2100,229 +3232,8 @@ export class PdfReaderUi {
   }
 }
 
-
-function normalizeLocalPath(path: string): string {
-  return path.toLowerCase().replaceAll("/", String.fromCharCode(92));
-}
-
-function normalizeRotation(value: number): PageRotation {
-  const normalized = ((Math.round(value / 90) * 90) % 360 + 360) % 360;
-  return normalized as PageRotation;
-}
-
-function clampZoom(value: number): number {
-  return Number.isFinite(value) ? Math.max(0.25, Math.min(4, value)) : 1;
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function readRenderMode(): RenderMode {
-  try {
-    const value = globalThis.localStorage?.getItem(RENDER_MODE_STORAGE_KEY);
-    return value === "current" || value === "nearby" || value === "balanced" || value === "maximum" ? value : "balanced";
-  } catch { return "balanced"; }
-}
-
-function readHighQualityRendering(): boolean {
-  try {
-    const value = globalThis.localStorage?.getItem(RENDER_QUALITY_STORAGE_KEY);
-    return value === null || value === undefined ? true : value !== "false";
-  } catch { return true; }
-}
-
-function readRecentPaths(): string[] {
-  try {
-    const value: unknown = JSON.parse(globalThis.localStorage?.getItem(RECENT_STORAGE_KEY) ?? "[]");
-    if (!Array.isArray(value)) return [];
-    return value.filter((path): path is string => typeof path === "string" && path.length > 0).slice(0, MAX_RECENT_FILES);
-  } catch { return []; }
-}
-
-function readSessionRestoreEnabled(): boolean {
-  try {
-    const v = globalThis.localStorage?.getItem(SESSION_RESTORE_KEY);
-    // Default ON — restore unless explicitly disabled.
-    return v === null || v === "true";
-  } catch { return true; }
-}
-
-interface SavedSession {
-  tabs: Array<{ path: string; pageIndex: number; zoom: number; rotation: number }>;
-  activeTabPath: string | undefined;
-}
-
-function readSavedSession(): SavedSession {
-  try {
-    const raw = globalThis.localStorage?.getItem(SESSION_TABS_KEY);
-    if (!raw) return { tabs: [], activeTabPath: undefined };
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as Record<string, unknown>).tabs)) return { tabs: [], activeTabPath: undefined };
-    const p = parsed as Record<string, unknown>;
-    const tabs = (p.tabs as unknown[]).filter((t): t is SavedSession["tabs"][number] => {
-      if (!t || typeof t !== "object") return false;
-      const tab = t as Record<string, unknown>;
-      return typeof tab.path === "string" && tab.path.length > 0;
-    }).slice(0, MAX_TABS);
-    const activeTabPath = typeof p.activeTabPath === "string" ? p.activeTabPath : undefined;
-    return { tabs, activeTabPath };
-  } catch { return { tabs: [], activeTabPath: undefined }; }
-}
-
-function validateTextSearchResponse(value: unknown, pageCount: number): TextSearchResponse {
-  if (!value || typeof value !== "object") throw new Error("Worker returned malformed search results.");
-  const candidate = value as Partial<TextSearchResponse>;
-  if (!Array.isArray(candidate.matches)
-    || candidate.matches.length > MAX_SEARCH_RESULTS
-    || typeof candidate.truncated !== "boolean") {
-    throw new Error("Worker returned search results outside the allowed limits.");
-  }
-  const encoder = new TextEncoder();
-  const matches: TextSearchMatch[] = candidate.matches.map((match) => {
-    if (!match || typeof match !== "object"
-      || !Number.isSafeInteger(match.page_index)
-      || match.page_index < 0
-      || match.page_index >= pageCount
-      || typeof match.text !== "string"
-      || match.text.length === 0
-      || encoder.encode(match.text).byteLength > MAX_SEARCH_EXCERPT_BYTES) {
-      throw new Error("Worker returned an invalid search result entry.");
-    }
-    return { page_index: match.page_index, text: match.text };
-  });
-  return { matches, truncated: candidate.truncated };
-}
-
-function uuidBytes(value: string): Uint8Array {
-  const normalized = value.replaceAll("-", "");
-  if (!/^[0-9a-f]{32}$/i.test(normalized)) throw new Error("Invalid document identity");
-  return Uint8Array.from(normalized.match(/../g)!, (byte) => Number.parseInt(byte, 16));
-}
-
-function parseTextLayerBuffer(buffer: ArrayBuffer): TextSpan[] {
-  if (!buffer || buffer.byteLength < 4) return [];
-  if (buffer.byteLength > MAX_TEXT_LAYER_BYTES) return [];
-  const view = new DataView(buffer);
-  const count = view.getUint32(0, false); // big-endian
-  const spans: TextSpan[] = [];
-  const decoder = new TextDecoder("utf-8");
-  let offset = 4;
-  for (let i = 0; i < count; i++) {
-    if (offset + 18 > buffer.byteLength) break;
-    const x = view.getFloat32(offset, false);
-    const y = view.getFloat32(offset + 4, false);
-    const w = view.getFloat32(offset + 8, false);
-    const h = view.getFloat32(offset + 12, false);
-    const textLen = view.getUint16(offset + 16, false);
-    offset += 18;
-    if (offset + textLen > buffer.byteLength) break;
-    const t = decoder.decode(new Uint8Array(buffer, offset, textLen));
-    offset += textLen;
-    if (Number.isFinite(x) && Number.isFinite(y) && w > 0 && h > 0 && t.length > 0) {
-      spans.push({ t, x, y, w, h });
-    }
-  }
-  return spans;
-}
-
-export function coalesceTextSpans(rawSpans: TextSpan[]): TextSpan[] {
-  if (rawSpans.length <= 1) return rawSpans;
-  const result: TextSpan[] = [];
-  let current: TextSpan = { ...rawSpans[0]! };
-
-  for (let i = 1; i < rawSpans.length; i++) {
-    const next = rawSpans[i]!;
-    const verticalDiff = Math.abs(next.y - current.y);
-    const minH = Math.min(current.h, next.h);
-    const sameLine = verticalDiff <= minH * 0.35;
-    const gap = next.x - (current.x + current.w);
-
-    const isCurrentSpace = current.t === " " || current.t.endsWith(" ");
-    const isNextSpace = next.t === " " || next.t.startsWith(" ");
-    const isNormalWordGap = gap >= -1.5 && gap <= Math.max(2.0, current.h * 0.22);
-
-    if (sameLine && !isCurrentSpace && !isNextSpace && isNormalWordGap) {
-      current.t += next.t;
-      current.w = (next.x + next.w) - current.x;
-      current.h = Math.max(current.h, next.h);
-    } else {
-      if (sameLine && gap > Math.max(2.0, current.h * 0.22) && !isCurrentSpace && !isNextSpace) {
-        current.t += " ";
-        current.w = Math.max(current.w, next.x - current.x);
-      }
-      result.push(current);
-      current = { ...next };
-    }
-  }
-  result.push(current);
-  return result;
-}
-
-export interface LocalRect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-export function mergeLineRects(clientRects: DOMRect[], slotRect: DOMRect): LocalRect[] {
-  if (clientRects.length === 0) return [];
-  const raw: LocalRect[] = clientRects
-    .map((cr) => ({
-      x: cr.left - slotRect.left,
-      y: cr.top - slotRect.top,
-      w: cr.width,
-      h: cr.height,
-    }))
-    .filter((r) => r.w > 0 && r.h > 0);
-
-  if (raw.length === 0) return [];
-
-  // Sort by Y first (bucketed to text line height), then X
-  raw.sort((a, b) => {
-    const minH = Math.min(a.h, b.h);
-    if (Math.abs(a.y - b.y) > minH * 0.4) {
-      return a.y - b.y;
-    }
-    return a.x - b.x;
-  });
-
-  const merged: LocalRect[] = [];
-  let current: LocalRect = { ...raw[0]! };
-
-  for (let i = 1; i < raw.length; i++) {
-    const next = raw[i]!;
-    const vOverlap = Math.min(current.y + current.h, next.y + next.h) - Math.max(current.y, next.y);
-    const minH = Math.min(current.h, next.h);
-    const isSameLine = vOverlap >= minH * 0.4;
-    const maxGap = Math.max(20, current.h * 1.6);
-    const isHorizontalAdjacent = next.x <= current.x + current.w + maxGap;
-
-    if (isSameLine && isHorizontalAdjacent) {
-      const right = Math.max(current.x + current.w, next.x + next.w);
-      const top = Math.min(current.y, next.y);
-      const bottom = Math.max(current.y + current.h, next.y + next.h);
-      current.x = Math.min(current.x, next.x);
-      current.y = top;
-      current.w = right - current.x;
-      current.h = bottom - top;
-    } else {
-      merged.push(current);
-      current = { ...next };
-    }
-  }
-  merged.push(current);
-  return merged;
-}
-function targetDimensions(cssWidth: number, pageWidth: number, pageHeight: number): [number, number] {
-  const width = Number.isFinite(cssWidth) && cssWidth > 0 ? cssWidth : 1000;
-  if (!Number.isFinite(pageWidth) || !Number.isFinite(pageHeight) || pageWidth <= 0 || pageHeight <= 0) {
-    throw new Error("The PDF page has invalid dimensions.");
-  }
-  const ratio = pageHeight / pageWidth;
-  const scale = Math.min(1, 8192 / width, 8192 / (width * ratio), Math.sqrt(8_388_608 / (width * width * ratio)));
-  return [Math.max(1, Math.floor(width * scale)), Math.max(1, Math.floor(width * ratio * scale))];
 }
 
 async function encodePageJpeg(png: ArrayBuffer, document: Document): Promise<ArrayBuffer> {

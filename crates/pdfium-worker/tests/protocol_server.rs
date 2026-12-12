@@ -399,3 +399,108 @@ fn worker_reports_two_page_metadata_and_renders_second_page() {
     assert_eq!(read_frame(&mut out).kind, Kind::Ack);
     wait_exit(&mut child);
 }
+
+#[test]
+fn worker_handles_phase2_text_layer_search_rects_outline_and_links() {
+    let mut child = Command::new(exe())
+        .args(["--serve", "--pdfium-path"])
+        .arg(dll_path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = child.stdout.take().unwrap();
+    assert_eq!(read_frame(&mut out).kind, Kind::Ready);
+
+    let tab = [0x33u8; 16];
+    let generation = 5u64;
+    let fixture = two_page_fixture_path();
+    let path = fixture.to_str().unwrap().as_bytes();
+    let mut open = tab.to_vec();
+    open.extend_from_slice(&generation.to_be_bytes());
+    open.extend_from_slice(&(path.len() as u32).to_be_bytes());
+    open.extend_from_slice(path);
+    send(
+        &mut child,
+        Frame {
+            kind: Kind::Open,
+            request_id: 1,
+            payload: open,
+        },
+    );
+    assert_eq!(read_frame(&mut out).kind, Kind::Ack);
+
+    // GET_TEXT_LAYER for page 0
+    let mut page0 = tab.to_vec();
+    page0.extend_from_slice(&generation.to_be_bytes());
+    page0.extend_from_slice(&0u32.to_be_bytes());
+    send(
+        &mut child,
+        Frame {
+            kind: Kind::GetTextLayer,
+            request_id: 2,
+            payload: page0.clone(),
+        },
+    );
+    let text_layer = read_frame(&mut out);
+    assert_eq!(text_layer.kind, Kind::TextLayer);
+    assert!(read_u32(&text_layer.payload, 0).unwrap() > 0);
+
+    // GET_SEARCH_RECTS for "LitheXPDF" on page 0
+    let query = b"LitheXPDF";
+    let mut rects_req = page0.clone();
+    rects_req.push(0);
+    rects_req.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    rects_req.extend_from_slice(query);
+    send(
+        &mut child,
+        Frame {
+            kind: Kind::GetSearchRects,
+            request_id: 3,
+            payload: rects_req,
+        },
+    );
+    let rects = read_frame(&mut out);
+    assert_eq!(rects.kind, Kind::SearchRects);
+    assert!(read_u32(&rects.payload, 0).unwrap() >= 1);
+
+    // GET_OUTLINE
+    let mut outline_req = tab.to_vec();
+    outline_req.extend_from_slice(&generation.to_be_bytes());
+    send(
+        &mut child,
+        Frame {
+            kind: Kind::GetOutline,
+            request_id: 4,
+            payload: outline_req,
+        },
+    );
+    let outline = read_frame(&mut out);
+    assert_eq!(outline.kind, Kind::Outline);
+    assert!(outline.payload.len() >= 4);
+
+    // GET_PAGE_LINKS for page 0
+    send(
+        &mut child,
+        Frame {
+            kind: Kind::GetPageLinks,
+            request_id: 5,
+            payload: page0,
+        },
+    );
+    let links = read_frame(&mut out);
+    assert_eq!(links.kind, Kind::PageLinks);
+    assert!(links.payload.len() >= 4);
+
+    send(
+        &mut child,
+        Frame {
+            kind: Kind::Shutdown,
+            request_id: 6,
+            payload: vec![],
+        },
+    );
+    assert_eq!(read_frame(&mut out).kind, Kind::Ack);
+    wait_exit(&mut child);
+}
